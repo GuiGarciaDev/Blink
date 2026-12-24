@@ -1,6 +1,6 @@
 //! Blink's main window: share, watch, and see who is in the room.
 //! Closing it only hides it; Blink keeps running in the tray.
-use crate::{room::MAX_PEOPLE, skin::{self, *}, ui::{UiMsg, post}, win::*};
+use crate::{keys::{self, Hotkey, Which}, room::MAX_PEOPLE, skin::{self, *}, ui::{UiMsg, post}, win::*};
 use iroh::EndpointId;
 use std::cell::RefCell;
 use windows::{
@@ -28,6 +28,11 @@ pub enum Act {
     Join,
     Leave,
     Remove(EndpointId),
+    Settings,
+    Back,
+    /// Wait for new keys for this shortcut.
+    Change(Which),
+    ResetKeys,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -37,6 +42,18 @@ pub struct Person {
     pub online: bool,
     pub live: Option<String>,
     pub watched: bool,
+}
+
+/// The settings page.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Settings {
+    /// Names of the shortcuts in use: share, watch.
+    pub keys: [String; 2],
+    /// Waiting for new keys for this one.
+    pub changing: Option<Which>,
+    /// Good or bad news, and whether it's bad.
+    pub note: Option<(String, bool)>,
+    pub defaults: bool,
 }
 
 /// Everything the window shows.
@@ -49,13 +66,15 @@ pub struct Model {
     /// How many are watching us, if we're sharing.
     pub live: Option<u32>,
     pub sound: bool,
-    pub share_key: Option<&'static str>,
-    pub watch_key: Option<&'static str>,
+    pub share_key: Option<String>,
+    pub watch_key: Option<String>,
+    /// Shown instead of the room while open.
+    pub settings: Option<Settings>,
 }
 
 #[derive(Clone, PartialEq, Debug)]
 struct Button {
-    label: &'static str,
+    label: String,
     act: Act,
     look: Look,
     at: Area,
@@ -87,6 +106,8 @@ const ROOM_Y: f32 = 142.0;
 const ROW_Y: f32 = 170.0;
 const ROW_H: f32 = 48.0;
 const FOOT_Y: f32 = 380.0;
+/// First row of the settings page.
+const SET_Y: f32 = 88.0;
 const BUTTON_H: f32 = 26.0;
 const GAP: f32 = 6.0;
 const FIRST_ID: usize = 100;
@@ -104,15 +125,26 @@ fn row(i: usize) -> Area {
 fn buttons(m: &Model) -> Vec<Button> {
     let mut out = vec![];
     // Laid out from the right edge inwards. The first one is the most important.
-    let mut line = |y: f32, right: f32, behind, list: &[(&'static str, Act, Look)]| {
+    let mut line = |y: f32, right: f32, behind, list: &[(&str, Act, Look)]| {
         let mut x = right;
         for (label, act, look) in list {
             let w = width(label);
             x -= w;
-            out.push(Button { label, act: *act, look: *look, at: area(x, y, w, BUTTON_H), behind });
+            out.push(Button { label: label.to_string(), act: *act, look: *look, at: area(x, y, w, BUTTON_H), behind });
             x -= GAP;
         }
     };
+    if let Some(s) = &m.settings {
+        for (i, which) in [Which::Share, Which::Watch].into_iter().enumerate() {
+            let (label, look) = if s.changing == Some(which) { ("Press the keys…", Look::Main) } else { (s.keys[i].as_str(), Look::Plain) };
+            line(SET_Y + i as f32 * ROW_H + (ROW_H - BUTTON_H) / 2.0, W - PAD, BACK, &[(label, Act::Change(which), look)]);
+        }
+        line(FOOT_Y, PAD + width("Back"), BACK, &[("Back", Act::Back, Look::Plain)]);
+        if !s.defaults {
+            line(SET_Y + 2.0 * ROW_H + 10.0, W - PAD, BACK, &[("Reset", Act::ResetKeys, Look::Plain)]);
+        }
+        return out;
+    }
     let (y, right) = (CARD_AT.y + (CARD_AT.h - BUTTON_H) / 2.0, CARD_AT.x + CARD_AT.w - 14.0);
     if m.live.is_some() {
         line(y, right, CARD, &[("Stop", Act::Share, Look::Danger)]);
@@ -142,6 +174,7 @@ fn buttons(m: &Model) -> Vec<Button> {
         (_, false) => ("Leave room", Act::Leave),
     };
     line(FOOT_Y, PAD + width(foot.0), BACK, &[(foot.0, foot.1, Look::Plain)]);
+    line(FOOT_Y, W - PAD, BACK, &[("Settings", Act::Settings, Look::Plain)]);
     out
 }
 
@@ -161,12 +194,33 @@ fn paint(p: &Pen, m: &Model, buttons: &[Button]) {
     };
     p.right(&status, area(W - PAD - 200.0, 12.0, 200.0, 36.0), 12.5, false, if online > 0 { GREEN } else { MUTED });
 
+    if let Some(s) = &m.settings {
+        p.left("SHORTCUTS", area(PAD, 60.0, 200.0, 22.0), 12.5, true, MUTED);
+        let rows = [("Share your screen", "Opens the menu. Press again to stop"), ("Watch a friend", "Lets you choose if several are live")];
+        for (i, (head, sub)) in rows.into_iter().enumerate() {
+            let r = area(PAD, SET_Y + i as f32 * ROW_H, W - 2.0 * PAD, ROW_H);
+            p.fill(area(r.x, r.y, r.w, 1.0), 0.0, 0x2A2C36);
+            let w = until(r) - r.x;
+            p.left(head, area(r.x, r.y + 6.0, w, 19.0), 14.0, true, TEXT);
+            p.left(sub, area(r.x, r.y + 24.0, w, 17.0), 12.0, false, MUTED);
+        }
+        let y = SET_Y + 2.0 * ROW_H;
+        p.fill(area(PAD, y, W - 2.0 * PAD, 1.0), 0.0, 0x2A2C36);
+        let (note, c) = match (&s.note, s.changing) {
+            (Some((n, bad)), _) => (n.as_str(), if *bad { RED } else { GREEN }),
+            (None, Some(_)) => ("Press the new shortcut, or Esc to cancel. If nothing happens, another app is already using it.", TEXT),
+            (None, None) => ("Shortcuts work in every app, even in a game. Click one to change it.", MUTED),
+        };
+        p.lines(note, area(PAD, y + 14.0, W - 2.0 * PAD - 80.0, 60.0), 12.5, c);
+        p.right(&format!("Blink {}", env!("CARGO_PKG_VERSION")), area(W - PAD - 200.0, FOOT_Y, 200.0, BUTTON_H), 12.0, false, 0x7E808D);
+        return;
+    }
     p.fill(CARD_AT, 7.0, CARD);
     p.outline(CARD_AT, 7.0, if m.live.is_some() { RED } else { LINE });
     let (head, sub) = match m.live {
         Some(0) => ("You're live", "Nobody watching yet".to_string()),
         Some(n) => ("You're live", format!("{n} watching")),
-        None => ("Share your screen", m.share_key.map_or("Pick a window or screen".into(), |k| format!("{k} from any app"))),
+        None => ("Share your screen", m.share_key.as_ref().map_or("Pick a window or screen".into(), |k| format!("{k} from any app"))),
     };
     let x = CARD_AT.x + 14.0;
     let w = until(CARD_AT) - x;
@@ -174,7 +228,10 @@ fn paint(p: &Pen, m: &Model, buttons: &[Button]) {
     p.left(&sub, area(x, CARD_AT.y + 34.0, w, 20.0), 12.5, false, MUTED);
 
     p.left("ROOM", area(PAD, ROOM_Y, 100.0, 22.0), 12.5, true, MUTED);
-    p.right(&format!("{} of {MAX_PEOPLE}", m.people.len() + 1), area(W - PAD - 100.0, ROOM_Y, 100.0, 22.0), 12.5, false, MUTED);
+    p.left(&format!("{} of {MAX_PEOPLE}", m.people.len() + 1), area(PAD + 48.0, ROOM_Y, 100.0, 22.0), 12.5, false, MUTED);
+    if let Some(k) = &m.watch_key {
+        p.right(&format!("{k} to watch"), area(W - PAD - 220.0, ROOM_Y, 220.0, 22.0), 12.5, false, MUTED);
+    }
     for i in 0..MAX_PEOPLE {
         let r = row(i);
         p.fill(area(r.x, r.y, r.w, 1.0), 0.0, 0x2A2C36);
@@ -203,11 +260,6 @@ fn paint(p: &Pen, m: &Model, buttons: &[Button]) {
         p.left(name, area(x, r.y + 6.0, w, 19.0), 14.0, true, if on { TEXT } else { MUTED });
         p.left(&note, area(x, r.y + 24.0, w, 17.0), 12.0, false, c);
     }
-    let mut foot = format!("v{}", env!("CARGO_PKG_VERSION"));
-    if let Some(k) = m.watch_key {
-        foot = format!("{k} to watch  ·  {foot}");
-    }
-    p.right(&foot, area(W - PAD - 200.0, FOOT_Y, 200.0, BUTTON_H), 12.0, false, 0x7E808D);
 }
 
 fn scale(h: HWND) -> f32 {
@@ -259,7 +311,17 @@ pub fn update(model: Model) {
 
 /// Lets Tab, Enter, Space and Esc work. True if the message was handled.
 pub fn dialog_key(m: &MSG) -> bool {
-    let Some(h) = STATE.with_borrow(|s| s.as_ref().map(|s| s.hwnd)) else { return false };
+    let look = |s: &State| (s.hwnd, s.model.settings.as_ref().is_some_and(|s| s.changing.is_some()));
+    let Some((h, changing)) = STATE.with_borrow(|s| s.as_ref().map(look)) else { return false };
+    let ours = m.hwnd == h || unsafe { IsChild(h, m.hwnd) }.as_bool();
+    if changing && ours && (WM_KEYFIRST..=WM_KEYLAST).contains(&m.message) {
+        let held_down = m.lParam.0 >> 30 & 1 != 0;
+        let key = m.wParam.0 as u16;
+        if matches!(m.message, WM_KEYDOWN | WM_SYSKEYDOWN) && !held_down && !keys::is_modifier(key) {
+            post(if key == VK_ESCAPE.0 { UiMsg::NewKey(None) } else { UiMsg::NewKey(Some(Hotkey::pressed(key))) });
+        }
+        return true;
+    }
     unsafe { IsWindowVisible(h).as_bool() && IsDialogMessageW(h, m).as_bool() }
 }
 
@@ -287,7 +349,7 @@ fn sync() {
                 continue;
             };
             let px = |v: f32| (v * k).round() as i32;
-            let _ = SetWindowTextW(*h, &wide(b.label));
+            let _ = SetWindowTextW(*h, &wide(&b.label));
             let _ = SetWindowPos(*h, None, px(b.at.x), px(b.at.y), px(b.at.w), px(b.at.h), SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
             let _ = InvalidateRect(Some(*h), None, false);
         }
@@ -339,7 +401,7 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let i = (d.CtlID as usize).wrapping_sub(FIRST_ID);
                 if let Some(s) = state() && let Some(b) = s.shown.get(i) {
                     let t = Touch::new(d.itemState.0, s.hover == Some(i));
-                    skin::button(d.hDC, d.rcItem, scale(hwnd), b.behind, b.label, b.look, t);
+                    skin::button(d.hDC, d.rcItem, scale(hwnd), b.behind, &b.label, b.look, t);
                 }
                 return LRESULT(1);
             }
@@ -360,10 +422,18 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         press(i);
                     }
                 }
+                // Esc: one step back.
+                2 if state().is_some_and(|s| s.model.settings.is_some()) => post(UiMsg::Act(Act::Back)),
                 2 => post(UiMsg::CloseHome),
                 id if id >= FIRST_ID && wp.0 >> 16 == BN_CLICKED as usize => press(id - FIRST_ID),
                 _ => {}
             },
+            WM_ACTIVATE if wp.0 as u32 & 0xffff == WA_INACTIVE => {
+                if state().is_some_and(|s| s.model.settings.is_some_and(|s| s.changing.is_some())) {
+                    post(UiMsg::NewKey(None));
+                }
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
             WM_CLOSE => post(UiMsg::CloseHome),
             WM_DPICHANGED => {
                 let r = *(lp.0 as *const RECT);
@@ -390,7 +460,7 @@ mod tests {
         };
         Model {
             me: "Me".into(), mine, people: (0..people).map(person).collect(), live: None, sound: true,
-            share_key: Some("Ctrl+Shift+F9"), watch_key: None,
+            share_key: Some("Ctrl+Shift+F9".into()), watch_key: None, settings: None,
         }
     }
 
@@ -410,6 +480,16 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn settings_buttons_fit() {
+        for changing in [None, Some(Which::Share), Some(Which::Watch)] {
+            let s = Settings { keys: ["Ctrl+Shift+Alt+Page Down".into(), "F8".into()], changing, note: None, defaults: false };
+            let all = buttons(&Model { settings: Some(s), ..model(true, 2) });
+            assert_eq!(all.len(), 4);
+            assert!(all.iter().all(|b| b.at.x >= PAD && b.at.x + b.at.w <= W - PAD + 0.1), "{all:?}");
         }
     }
 

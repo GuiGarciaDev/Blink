@@ -2,7 +2,7 @@
 //!
 //! Friends stay connected while the app runs, so sharing starts without any connection setup.
 //! Relay servers may help two PCs find each other, but video is only ever sent on a direct path.
-use crate::{audio::Sound, code, log, profile::Profile, room::{MAX_PEOPLE, Member, clean_name}, share::{Frame, ShareCtl}};
+use crate::{audio::Sound, code, keys::Hotkey, log, profile::Profile, room::{MAX_PEOPLE, Member, clean_name}, share::{Frame, ShareCtl}};
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::{BufMut, Bytes, BytesMut};
 use iroh::{
@@ -53,6 +53,7 @@ pub enum Cmd {
     /// Leaves the room, or closes it if it's yours.
     Leave,
     Remove(EndpointId),
+    SaveKeys([Hotkey; 2]),
     Internal(Internal),
 }
 
@@ -374,6 +375,11 @@ impl Actor {
                     });
                     self.profile.drop_invites();
                     self.room_changed(Duration::ZERO);
+                }
+                Cmd::SaveKeys(k) => {
+                    if let Err(e) = self.profile.set_keys(k) {
+                        self.emit(Event::Problem(format!("Couldn't save the shortcuts: {e}")));
+                    }
                 }
                 Cmd::Remove(id) => {
                     if self.profile.edit_room(|r| r.remove(&id)) {

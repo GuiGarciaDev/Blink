@@ -1,5 +1,5 @@
 //! Tray icon, global hotkeys, on-screen badges, and the glue between everything.
-use crate::{audio::{self, PlayCtl}, code, code_ui::{self, Mode}, home::{self, Act}, log, net::*, picker, room::MAX_PEOPLE, share::{self, ShareCtl, Signal, Source}, viewer, win::*};
+use crate::{audio::{self, PlayCtl}, chooser, code, code_ui::{self, Mode}, home::{self, Act}, keys::{self, Hotkey, Which}, log, net::*, picker, room::MAX_PEOPLE, share::{self, ShareCtl, Signal, Source}, viewer, win::*};
 use anyhow::Result;
 use iroh::EndpointId;
 use std::{
@@ -13,7 +13,7 @@ use windows::{
         Foundation::*,
         Graphics::Gdi::*,
         System::{Com::*, LibraryLoader::GetModuleHandleW},
-        UI::{HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+        UI::{HiDpi::GetDpiForWindow, Shell::*, WindowsAndMessaging::*},
     },
     core::{HSTRING, PCWSTR, w},
 };
@@ -30,6 +30,11 @@ pub enum UiMsg {
     /// Open the main window.
     Hello,
     CloseHome,
+    /// New keys for the shortcut being changed, or none to cancel.
+    NewKey(Option<Hotkey>),
+    /// Whom to watch from now on, if anyone.
+    Chosen(Option<EndpointId>),
+    CloseChooser,
     /// A button in the main window.
     Act(Act),
     ShareEnded(Option<String>),
@@ -51,12 +56,14 @@ const WM_TRAY: u32 = WM_APP + 2;
 const WM_HELLO: u32 = WM_APP + 3;
 const HK_SHARE: i32 = 1;
 const HK_WATCH: i32 = 2;
+const HK: [i32; 2] = [HK_SHARE, HK_WATCH];
 const M_SHARE: u32 = 10;
 const M_INVITE: u32 = 11;
 const M_JOIN: u32 = 12;
 const M_QUIT: u32 = 13;
 const M_LEAVE: u32 = 14;
 const M_OPEN: u32 = 15;
+const M_SETTINGS: u32 = 16;
 const M_FRIEND: u32 = 100;
 const M_REMOVE: u32 = 200;
 
@@ -219,6 +226,8 @@ struct FriendView {
     name: String,
     online: bool,
     live: Option<String>,
+    /// Higher means they started more recently.
+    live_order: u32,
 }
 
 struct Watching {
@@ -234,6 +243,8 @@ pub struct Settings {
     pub sound: bool,
     /// Tests only: with a shared window, send every app's sound as if sharing the screen.
     pub all_sound: bool,
+    /// Wanted shortcuts: share, watch.
+    pub keys: [Hotkey; 2],
     pub hotkeys: bool,
     pub private: bool,
     pub auto_watch: bool,
@@ -244,9 +255,13 @@ struct App {
     net: Net,
     set: Settings,
     main: HWND,
-    /// The shortcuts that were free, if any.
-    share_key: Option<&'static str>,
-    watch_key: Option<&'static str>,
+    /// The shortcuts we really got: share, watch.
+    keys: [Option<Hotkey>; 2],
+    settings_open: bool,
+    changing: Option<Which>,
+    note: Option<(String, bool)>,
+    chooser: HWND,
+    lives: u32,
     picker: HWND,
     home: HWND,
     /// Said once per run that closing the window doesn't quit.
@@ -393,6 +408,82 @@ impl App {
         }
     }
 
+    fn key_name(&self, w: Which) -> Option<String> {
+        self.keys[w as usize].map(|k| k.name())
+    }
+
+    /// Claims the wanted shortcuts from Windows and says so if it had to settle for others.
+    fn claim_keys(&mut self) {
+        if self.set.hotkeys {
+            self.keys = keys::claim(self.main, HK, self.set.keys);
+        }
+        let names = self.keys.map(|k| k.map(|k| k.name()));
+        log!("ui: shortcuts: share {:?}, watch {:?}", names[0], names[1]);
+        tray(self.main, NIM_MODIFY, names[0].as_deref());
+        self.note = self.conflict().or(self.note.take());
+    }
+
+    /// Says so if a wanted shortcut belongs to another app.
+    fn conflict(&self) -> Option<(String, bool)> {
+        let (want, got) = self.set.keys.into_iter().zip(self.keys).find(|(want, got)| *got != Some(*want))?;
+        let instead = got.map_or("Pick a different one.".into(), |k| format!("Using {} instead.", k.name()));
+        self.set.hotkeys.then(|| (format!("Another app is using {}. {instead}", want.name()), true))
+    }
+
+    fn save_keys(&mut self, new: [Hotkey; 2]) {
+        self.changing = None;
+        self.set.keys = new;
+        self.net.send(Cmd::SaveKeys(new));
+        self.note = Some(("Saved.".into(), false));
+        self.claim_keys();
+    }
+
+    fn new_key(&mut self, k: Option<Hotkey>) {
+        let Some(which) = self.changing else { return };
+        let Some(k) = k else {
+            self.changing = None;
+            self.note = None;
+            return self.claim_keys();
+        };
+        let i = which as usize;
+        let bad = if let Some(p) = k.problem() {
+            Some(p.to_string())
+        } else if k == self.set.keys[1 - i] {
+            Some(format!("{} is already your other shortcut. Try a different one.", k.name()))
+        } else if !k.register(self.main, HK[i]) {
+            Some(format!("Another app is using {}. Try a different one.", k.name()))
+        } else {
+            None
+        };
+        if bad.is_some() {
+            // Keep waiting for a better one.
+            self.note = bad.map(|b| (b, true));
+            return;
+        }
+        let mut new = self.set.keys;
+        new[i] = k;
+        self.save_keys(new);
+    }
+
+    fn leave_settings(&mut self) {
+        self.new_key(None);
+        self.settings_open = false;
+    }
+
+    /// Several friends are live: let the user choose.
+    fn ask_whom(&self, ids: &[EndpointId]) {
+        let find = |id: &EndpointId| self.friends.iter().find(|f| f.id == *id);
+        let mut items: Vec<_> = ids.iter().filter_map(find).map(|f| {
+            let title = f.live.as_deref().unwrap_or("");
+            let note = if title.is_empty() { "Live".into() } else { format!("Live · {title}") };
+            chooser::Item { name: f.name.clone(), note, id: Some(f.id) }
+        }).collect();
+        if let Some(f) = self.watching.as_ref().and_then(|w| find(&w.id)) {
+            items.push(chooser::Item { name: format!("Stop watching {}", f.name), note: String::new(), id: None });
+        }
+        chooser::show(self.chooser, items);
+    }
+
     /// What the main window should show right now.
     fn model(&self) -> home::Model {
         let watched = self.watching.as_ref().map(|w| w.id);
@@ -404,8 +495,14 @@ impl App {
             }).collect(),
             live: self.share.as_ref().map(|_| self.watchers),
             sound: self.set.sound,
-            share_key: self.share_key,
-            watch_key: self.watch_key,
+            share_key: self.key_name(Which::Share),
+            watch_key: self.key_name(Which::Watch),
+            settings: self.settings_open.then(|| home::Settings {
+                keys: [Which::Share, Which::Watch].map(|w| self.key_name(w).unwrap_or("None".into())),
+                changing: self.changing,
+                note: self.note.clone(),
+                defaults: self.set.keys == keys::DEFAULTS,
+            }),
         }
     }
 
@@ -421,7 +518,7 @@ impl App {
             };
             add(M_OPEN, "Open Blink", MF_STRING);
             let share = if self.share.is_some() { "Stop sharing" } else { "Share…" };
-            add(M_SHARE, &format!("{share}\t{}", self.share_key.unwrap_or("")), MF_STRING);
+            add(M_SHARE, &format!("{share}\t{}", self.key_name(Which::Share).unwrap_or_default()), MF_STRING);
             let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
             let people = self.friends.len() + 1;
             add(0, &format!("Room: {people} of {MAX_PEOPLE} people"), MF_GRAYED);
@@ -455,6 +552,7 @@ impl App {
                 add(M_LEAVE, if self.mine { "Close this room" } else { "Leave this room" }, MF_STRING);
             }
             let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
+            add(M_SETTINGS, "Settings…", MF_STRING);
             add(M_QUIT, &format!("Quit Blink {}", env!("CARGO_PKG_VERSION")), MF_STRING);
             let p = cursor();
             let _ = SetForegroundWindow(self.main);
@@ -500,8 +598,8 @@ impl App {
                 let mut old = std::mem::take(&mut self.friends);
                 for (id, name) in others {
                     let known = old.iter().position(|f| f.id == id).map(|i| old.swap_remove(i));
-                    let (online, live) = known.map_or((false, None), |f| (f.online, f.live));
-                    self.friends.push(FriendView { id, name, online, live });
+                    let (online, live, live_order) = known.map_or((false, None, 0), |f| (f.online, f.live, f.live_order));
+                    self.friends.push(FriendView { id, name, online, live, live_order });
                 }
             }
             Event::Problem(s) if code_ui::mode() == Some(Mode::Join) => {
@@ -528,13 +626,15 @@ impl App {
                 if f.live.replace(title).is_some() {
                     return;
                 }
+                self.lives += 1;
+                f.live_order = self.lives;
+                let others = self.friends.iter().any(|f| f.id != id && f.live.is_some());
                 if self.set.auto_watch {
                     self.watch(id);
                 } else {
-                    match self.watch_key {
-                        Some(k) => self.say(&format!("{name} is live  ·  {k} to watch")),
-                        None => self.say(&format!("{name} is live  ·  right-click the blue dot to watch")),
-                    }
+                    let how = self.key_name(Which::Watch).unwrap_or("right-click the blue dot".into());
+                    let (too, what) = if others { (" too", "choose") } else { ("", "watch") };
+                    self.say(&format!("{name} is live{too}  ·  {how} to {what}"));
                 }
             }
             Event::Ended { id } => self.ended(id),
@@ -574,13 +674,33 @@ impl App {
                 }
             }
             UiMsg::WatchKey => {
-                if self.watching.is_some() {
-                    self.unwatch();
-                } else if let Some(id) = self.friends.iter().rev().find(|f| f.live.is_some()).map(|f| f.id) {
-                    self.watch(id);
-                } else {
-                    self.say("Nobody is live right now");
+                if chooser::is_open() {
+                    chooser::hide(self.chooser);
+                    return true;
                 }
+                let live: Vec<_> = self.friends.iter().filter(|f| f.live.is_some()).map(|f| (f.id, f.live_order)).collect();
+                match on_watch_key(self.watching.as_ref().map(|w| w.id), live) {
+                    Next::Nobody => self.say("Nobody is live right now"),
+                    Next::Watch(id) => self.watch(id),
+                    Next::Stop => self.unwatch(),
+                    Next::Ask(ids) => self.ask_whom(&ids),
+                }
+            }
+            UiMsg::CloseChooser => chooser::hide(self.chooser),
+            UiMsg::Chosen(who) => {
+                chooser::hide(self.chooser);
+                match who.map(|id| (id, self.friends.iter().find(|f| f.id == id))) {
+                    None => self.unwatch(),
+                    Some((id, Some(f))) if f.live.is_some() => self.watch(id),
+                    Some((_, Some(f))) => self.say(&format!("{} just stopped sharing", f.name)),
+                    Some((_, None)) => {}
+                }
+            }
+            UiMsg::NewKey(k) => self.new_key(k),
+            UiMsg::Menu(M_SETTINGS) => {
+                self.settings_open = true;
+                self.note = self.conflict();
+                post(UiMsg::Hello);
             }
             UiMsg::Picked(s, sound) => {
                 picker::hide(self.picker);
@@ -593,6 +713,7 @@ impl App {
                 home::open(self.home);
             }
             UiMsg::CloseHome => {
+                self.leave_settings();
                 let _ = unsafe { ShowWindow(self.home, SW_HIDE) };
                 if !std::mem::replace(&mut self.told_about_tray, true) {
                     self.say("Blink is still running  ·  right-click the blue dot near the clock");
@@ -607,6 +728,16 @@ impl App {
                 Act::Join => post(UiMsg::Menu(M_JOIN)),
                 Act::Leave => post(UiMsg::Menu(M_LEAVE)),
                 Act::Remove(id) => self.remove(id),
+                Act::Settings => post(UiMsg::Menu(M_SETTINGS)),
+                Act::Back => self.leave_settings(),
+                Act::Change(w) if self.changing == Some(w) => self.new_key(None),
+                Act::Change(w) => {
+                    // Let go of ours, or pressing them would trigger them instead of arriving here.
+                    keys::release(self.main, HK);
+                    self.changing = Some(w);
+                    self.note = None;
+                }
+                Act::ResetKeys => self.save_keys(keys::DEFAULTS),
             },
             UiMsg::HideToast => {
                 self.toast.hide();
@@ -671,16 +802,29 @@ impl App {
     }
 }
 
-/// Takes the first free shortcut, because other apps may already use the usual one.
-fn hotkey(main: HWND, id: i32, key: VIRTUAL_KEY, names: [&'static str; 3]) -> Option<&'static str> {
-    let mods = [MOD_CONTROL, MOD_CONTROL | MOD_SHIFT, MOD_CONTROL | MOD_ALT];
-    let free = mods.iter().zip(names).find(|(m, _)| {
-        unsafe { RegisterHotKey(Some(main), id, **m | MOD_NOREPEAT, key.0 as u32) }.is_ok()
-    });
-    free.map(|(_, name)| name)
+/// What the watch shortcut should do.
+#[derive(PartialEq, Debug)]
+enum Next<T> {
+    Nobody,
+    Watch(T),
+    Stop,
+    /// Newest first.
+    Ask(Vec<T>),
 }
 
-fn tray(hwnd: HWND, add: bool, key: Option<&str>) {
+/// `live` is everyone who is sharing, with a number that grows with each start.
+fn on_watch_key<T: PartialEq + Copy>(watching: Option<T>, mut live: Vec<(T, u32)>) -> Next<T> {
+    live.sort_by_key(|(_, order)| std::cmp::Reverse(*order));
+    let others: Vec<T> = live.into_iter().map(|(id, _)| id).filter(|id| Some(*id) != watching).collect();
+    match (watching, &others[..]) {
+        (Some(_), []) => Next::Stop,
+        (None, []) => Next::Nobody,
+        (None, [one]) => Next::Watch(*one),
+        _ => Next::Ask(others),
+    }
+}
+
+fn tray(hwnd: HWND, what: NOTIFY_ICON_MESSAGE, key: Option<&str>) {
     unsafe {
         let mut d = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
@@ -694,7 +838,7 @@ fn tray(hwnd: HWND, add: bool, key: Option<&str>) {
         for (a, b) in d.szTip.iter_mut().zip(key.map_or("Blink".into(), |k| format!("Blink – {k} to share")).encode_utf16()) {
             *a = b;
         }
-        let _ = Shell_NotifyIconW(if add { NIM_ADD } else { NIM_DELETE }, &d);
+        let _ = Shell_NotifyIconW(what, &d);
     }
 }
 
@@ -715,31 +859,35 @@ pub fn run(net: Net, set: Settings, started: Instant) -> Result<()> {
         class(w!("BlinkBadge"), Some(badgeproc));
         class(picker::CLASS, Some(picker::wndproc));
         class(home::CLASS, Some(home::wndproc));
+        class(chooser::CLASS, Some(chooser::wndproc));
         let main = CreateWindowExW(WINDOW_EX_STYLE(0), w!("BlinkMain"), w!("Blink"), WS_POPUP, 0, 0, 0, 0, None, None, Some(inst), None)?;
         let pick = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW, picker::CLASS, w!("Blink – choose what to share"), WS_POPUP,
             0, 0, 10, 10, None, None, Some(inst), None,
         )?;
         round_corners(pick);
+        let choose = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW, chooser::CLASS, w!("Blink – who to watch"), WS_POPUP,
+            0, 0, 10, 10, None, None, Some(inst), None,
+        )?;
+        round_corners(choose);
         if !set.private {
             let _ = SetWindowDisplayAffinity(pick, WDA_EXCLUDEFROMCAPTURE);
+            let _ = SetWindowDisplayAffinity(choose, WDA_EXCLUDEFROMCAPTURE);
         }
         MAIN.store(main.0 as isize, Ordering::Relaxed);
-        let (mut share_key, mut watch_key) = (None, None);
-        if set.hotkeys {
-            share_key = hotkey(main, HK_SHARE, VK_F9, ["Ctrl+F9", "Ctrl+Shift+F9", "Ctrl+Alt+F9"]);
-            watch_key = hotkey(main, HK_WATCH, VK_F10, ["Ctrl+F10", "Ctrl+Shift+F10", "Ctrl+Alt+F10"]);
-            log!("ui: shortcuts: share {share_key:?}, watch {watch_key:?}");
-        }
-        tray(main, true, share_key);
+        tray(main, NIM_ADD, None);
         let empty = home::Model {
-            me: set.name.clone(), mine: true, people: vec![], live: None, sound: set.sound, share_key, watch_key,
+            me: set.name.clone(), mine: true, people: vec![], live: None, sound: set.sound,
+            share_key: None, watch_key: None, settings: None,
         };
         let home = home::create(inst, empty)?;
         let mut app = App {
-            home, told_about_tray: false, watchers: 0, net, main, share_key, watch_key, picker: pick, live: Badge::new(inst, 0)?, toast: Badge::new(inst, 1)?,
+            home, told_about_tray: false, watchers: 0, net, main, keys: [None; 2], settings_open: false, changing: None, note: None,
+            chooser: choose, lives: 0, picker: pick, live: Badge::new(inst, 0)?, toast: Badge::new(inst, 1)?,
             mine: true, friends: vec![], share: None, prepared: None, watching: None, set,
         };
+        app.claim_keys();
         if !app.set.background {
             post(UiMsg::Hello);
         }
@@ -765,9 +913,26 @@ pub fn run(net: Net, set: Settings, started: Instant) -> Result<()> {
         }
         app.stop_share();
         app.unwatch();
-        tray(main, false, None);
+        tray(main, NIM_DELETE, None);
+        code_ui::close();
+        let _ = DestroyWindow(app.home);
+        crate::skin::release();
     }
     // Give the goodbye messages a moment to leave.
     std::thread::sleep(std::time::Duration::from_millis(150));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watch_key_only_asks_when_there_is_a_choice() {
+        assert_eq!(on_watch_key::<u8>(None, vec![]), Next::Nobody);
+        assert_eq!(on_watch_key(None, vec![(1, 5)]), Next::Watch(1));
+        assert_eq!(on_watch_key(None, vec![(1, 5), (2, 9), (3, 7)]), Next::Ask(vec![2, 3, 1]));
+        assert_eq!(on_watch_key(Some(1), vec![(1, 5)]), Next::Stop);
+        assert_eq!(on_watch_key(Some(1), vec![(1, 5), (2, 3)]), Next::Ask(vec![2]));
+    }
 }

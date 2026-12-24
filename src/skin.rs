@@ -89,6 +89,12 @@ fn pen() -> Result<Pen> {
     Ok(p)
 }
 
+/// Call before the app ends. Left to the very end, Windows has already unloaded the drawing
+/// code by the time these are released, and the app crashes.
+pub fn release() {
+    PEN.set(None);
+}
+
 /// Draws into `r` (in pixels) of a window. `back` covers it first.
 pub fn draw(dc: HDC, r: RECT, scale: f32, back: Color, f: impl FnOnce(&Pen)) {
     let go = || -> Result<()> {
@@ -128,6 +134,16 @@ impl Pen {
 
     /// One line, vertically centred, shortened with dots if it doesn't fit.
     pub fn text(&self, s: &str, a: Area, size: f32, bold: bool, c: Color, align: DWRITE_TEXT_ALIGNMENT) {
+        self.write(s, a, size, bold, c, align, false);
+    }
+
+    /// As many lines as needed, from the top.
+    pub fn lines(&self, s: &str, a: Area, size: f32, c: Color) {
+        self.write(s, a, size, false, c, DWRITE_TEXT_ALIGNMENT_LEADING, true);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write(&self, s: &str, a: Area, size: f32, bold: bool, c: Color, align: DWRITE_TEXT_ALIGNMENT, wrap: bool) {
         let go = || -> Result<()> {
             unsafe {
                 let weight = if bold { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL };
@@ -135,8 +151,8 @@ impl Pen {
                     w!("Bahnschrift"), None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!(""),
                 )?;
                 f.SetTextAlignment(align)?;
-                f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-                f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                f.SetParagraphAlignment(if wrap { DWRITE_PARAGRAPH_ALIGNMENT_NEAR } else { DWRITE_PARAGRAPH_ALIGNMENT_CENTER })?;
+                f.SetWordWrapping(if wrap { DWRITE_WORD_WRAPPING_WRAP } else { DWRITE_WORD_WRAPPING_NO_WRAP })?;
                 let dots = self.fonts.CreateEllipsisTrimmingSign(&f)?;
                 f.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, ..Default::default() }, &dots)?;
                 let b = self.rt.CreateSolidColorBrush(&color(c), None)?;

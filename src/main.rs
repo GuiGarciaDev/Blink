@@ -1,10 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! Blink: hotkey screen sharing straight from one PC to another.
 mod audio;
+mod chooser;
 mod code;
 mod code_ui;
 mod gpu;
 mod home;
+mod keys;
 mod net;
 mod pattern;
 mod picker;
@@ -83,6 +85,7 @@ fn start() -> Result<()> {
         video: profile.video(),
         sound: profile.sound(),
         all_sound: flag("--all-sound"),
+        keys: profile.keys(),
         hotkeys: !flag("--no-hotkeys"),
         private: flag("--private"),
         auto_watch: flag("--auto-watch"),
