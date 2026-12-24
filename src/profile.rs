@@ -8,6 +8,13 @@ use std::{fs, path::PathBuf, time::SystemTime};
 /// Invites that nobody used stop working after this long.
 const INVITE_LIFETIME_SECS: u64 = 48 * 3600;
 
+/// "Smooth" video: less than half the pixels, so it needs less from both PCs and the connection.
+const SMOOTH_HEIGHT: u32 = 720;
+const SMOOTH_KBPS: u32 = 7000;
+
+/// How to share: (highest kbps, frames per second, highest picture).
+pub type Video = (u32, u32, u32);
+
 #[derive(Serialize, Deserialize, Clone)]
 struct Invite {
     token: String,
@@ -36,6 +43,9 @@ struct Data {
     /// Shortcuts: share, watch.
     #[serde(default = "keys::defaults")]
     keys: [Hotkey; 2],
+    /// Frame rate before picture quality.
+    #[serde(default)]
+    smooth: bool,
     /// How loud each friend was last set, in percent.
     #[serde(default)]
     volumes: Vec<(EndpointId, u32)>,
@@ -97,6 +107,7 @@ impl Profile {
                 sound: true,
                 invites: vec![],
                 keys: keys::DEFAULTS,
+                smooth: false,
                 volumes: vec![],
             }
         };
@@ -122,8 +133,20 @@ impl Profile {
     pub fn set_name(&mut self, name: String) {
         self.data.name = name;
     }
-    pub fn video(&self) -> (u32, u32, u32) {
-        (self.data.max_kbps, self.data.fps, self.data.max_height)
+    /// The video settings for "sharp" and "smooth".
+    pub fn videos(&self) -> [Video; 2] {
+        let d = &self.data;
+        [(d.max_kbps, d.fps, d.max_height), (d.max_kbps.min(SMOOTH_KBPS), d.fps, d.max_height.min(SMOOTH_HEIGHT))]
+    }
+    pub fn video(&self) -> Video {
+        self.videos()[self.data.smooth as usize]
+    }
+    pub fn smooth(&self) -> bool {
+        self.data.smooth
+    }
+    pub fn set_smooth(&mut self, on: bool) {
+        self.data.smooth = on;
+        let _ = self.save();
     }
     pub fn port(&self) -> u16 {
         self.data.port

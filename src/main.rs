@@ -84,7 +84,8 @@ fn start() -> Result<()> {
     win::open_log(&dir);
     let set = ui::Settings {
         name: profile.name().to_string(),
-        video: profile.video(),
+        videos: profile.videos(),
+        smooth: profile.smooth(),
         sound: profile.sound(),
         all_sound: flag("--all-sound"),
         keys: profile.keys(),

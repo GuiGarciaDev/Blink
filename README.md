@@ -41,6 +41,9 @@ them: if no direct link is possible, Blink says so instead.
 if your router forwards Blink's UDP port (`port` in `%APPDATA%\Blink\profile.json`).
 
 ## Settings
+**Sharp or Smooth**: in the window's Settings. Sharp is up to 1080p. Smooth puts frame rate first: up to 720p and 7 Mbps.
+If the live is choppy during a game, limit the game's frame rate a little so the graphics card isn't completely full.
+
 `%APPDATA%\Blink\profile.json`: `name`, `max_kbps`, `fps`, `max_height`, `sound`. Quit Blink before editing it.
 Video is up to 1080p at 60 fps and 12 Mbps **per viewer**, so three viewers can need about 36 Mbps of upload.
 Lower `max_kbps` if your upload is slower. This file also holds your private

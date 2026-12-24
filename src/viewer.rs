@@ -257,6 +257,7 @@ pub fn run(o: Options, frames: Receiver<Frame>, need_key: impl Fn()) -> Result<(
             }
             let mut newest = None;
             while let Ok(f) = frames.try_recv() {
+                stats.arrived(&f);
                 if broken && !f.key {
                     continue;
                 }
@@ -290,7 +291,7 @@ pub fn run(o: Options, frames: Receiver<Frame>, need_key: impl Fn()) -> Result<(
                 }
                 shown += 1;
                 if fresh {
-                    stats.add(now_us().saturating_sub(*t));
+                    stats.shown(*t);
                 }
             }
         }
@@ -301,27 +302,47 @@ pub fn run(o: Options, frames: Receiver<Frame>, need_key: impl Fn()) -> Result<(
     }
 }
 
-/// Capture-to-display delay. Only meaningful when both ends share a clock (same PC).
+/// Where pictures get lost on the way: at the friend's PC, on the connection, or here.
 #[derive(Default)]
 struct Stats {
-    samples: Vec<u64>,
+    /// When each picture was captured, on the friend's clock.
+    captured: Vec<u64>,
+    /// Arrival time minus capture time. The clocks differ, so only changes mean anything.
+    trip: Vec<i64>,
+    bytes: usize,
+    delay: Vec<u64>,
     since: Option<Instant>,
 }
 impl Stats {
-    fn add(&mut self, us: u64) {
-        self.samples.push(us);
+    fn arrived(&mut self, f: &Frame) {
+        self.captured.push(f.captured_us);
+        self.trip.push(now_us() as i64 - f.captured_us as i64);
+        self.bytes += f.data.len();
         if self.since.get_or_insert_with(Instant::now).elapsed().as_secs() >= 5 {
             self.flush();
         }
     }
+    fn shown(&mut self, captured_us: u64) {
+        self.delay.push(now_us().saturating_sub(captured_us));
+    }
     fn flush(&mut self) {
         let Some(t) = self.since.take() else { return };
-        self.samples.sort_unstable();
-        let at = |p: usize| self.samples[(self.samples.len() - 1) * p / 100] as f64 / 1000.0;
+        let secs = t.elapsed().as_secs_f64();
+        let mut gaps: Vec<u64> = self.captured.windows(2).map(|w| w[1].saturating_sub(w[0])).collect();
+        gaps.sort_unstable();
+        self.trip.sort_unstable();
+        self.delay.sort_unstable();
+        let at = |v: &[u64], p: usize| v.get(v.len().saturating_sub(1) * p / 100).copied().unwrap_or(0) as f64 / 1000.0;
+        let late = |p: usize| self.trip.get((self.trip.len() - 1) * p / 100).map_or(0, |x| x - self.trip[0]) as f64 / 1000.0;
         log!(
             "viewer: {:.0} fps, capture-to-display delay {:.1} ms typical, {:.1} ms p95",
-            self.samples.len() as f64 / t.elapsed().as_secs_f64(), at(50), at(95),
+            self.delay.len() as f64 / secs, at(&self.delay, 50), at(&self.delay, 95),
         );
-        self.samples.clear();
+        log!(
+            "viewer: {:.0} pictures/s arrived at {:.1} Mbps; captured {:.0} ms apart typical, {:.0} p95, {:.0} max; connection hiccups {:.0} ms typical, {:.0} p95, {:.0} max",
+            self.captured.len() as f64 / secs, self.bytes as f64 * 8.0 / 1e6 / secs,
+            at(&gaps, 50), at(&gaps, 95), at(&gaps, 100), late(50), late(95), late(100),
+        );
+        *self = Self::default();
     }
 }

@@ -33,6 +33,8 @@ pub enum Act {
     /// Wait for new keys for this shortcut.
     Change(Which),
     ResetKeys,
+    /// Frame rate before picture quality, or the other way around.
+    Smooth(bool),
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -54,6 +56,9 @@ pub struct Settings {
     /// Good or bad news, and whether it's bad.
     pub note: Option<(String, bool)>,
     pub defaults: bool,
+    pub smooth: bool,
+    /// Changes to the video only count from the next share.
+    pub sharing: bool,
 }
 
 /// Everything the window shows.
@@ -108,6 +113,8 @@ const ROW_H: f32 = 48.0;
 const FOOT_Y: f32 = 380.0;
 /// First row of the settings page.
 const SET_Y: f32 = 88.0;
+/// The video part of the settings page.
+const VIDEO_Y: f32 = 262.0;
 const BUTTON_H: f32 = 26.0;
 const GAP: f32 = 6.0;
 const FIRST_ID: usize = 100;
@@ -139,6 +146,9 @@ fn buttons(m: &Model) -> Vec<Button> {
             let (label, look) = if s.changing == Some(which) { ("Press the keys…", Look::Main) } else { (s.keys[i].as_str(), Look::Plain) };
             line(SET_Y + i as f32 * ROW_H + (ROW_H - BUTTON_H) / 2.0, W - PAD, BACK, &[(label, Act::Change(which), look)]);
         }
+        let look = |on| if on { Look::Main } else { Look::Plain };
+        let y = VIDEO_Y + 26.0 + (ROW_H - BUTTON_H) / 2.0;
+        line(y, W - PAD, BACK, &[("Smooth", Act::Smooth(true), look(s.smooth)), ("Sharp", Act::Smooth(false), look(!s.smooth))]);
         line(FOOT_Y, PAD + width("Back"), BACK, &[("Back", Act::Back, Look::Plain)]);
         if !s.defaults {
             line(SET_Y + 2.0 * ROW_H + 10.0, W - PAD, BACK, &[("Reset", Act::ResetKeys, Look::Plain)]);
@@ -212,6 +222,15 @@ fn paint(p: &Pen, m: &Model, buttons: &[Button]) {
             (None, None) => ("Shortcuts work in every app, even in a game. Click one to change it.", MUTED),
         };
         p.lines(note, area(PAD, y + 14.0, W - 2.0 * PAD - 80.0, 60.0), 12.5, c);
+        p.left("VIDEO", area(PAD, VIDEO_Y, 200.0, 22.0), 12.5, true, MUTED);
+        let r = area(PAD, VIDEO_Y + 26.0, W - 2.0 * PAD, ROW_H);
+        p.fill(area(r.x, r.y, r.w, 1.0), 0.0, 0x2A2C36);
+        let w = until(r) - r.x;
+        let (head, sub) = if s.smooth { ("Frame rate first", "Up to 720p, lighter to send") } else { ("Picture quality first", "Up to 1080p") };
+        p.left(head, area(r.x, r.y + 6.0, w, 19.0), 14.0, true, TEXT);
+        p.left(if s.sharing { "From your next share on" } else { sub }, area(r.x, r.y + 24.0, w, 17.0), 12.0, false, MUTED);
+        p.lines("Is the live choppy? Limit the game's frame rate a little, so the graphics card has time for both.",
+            area(PAD, r.y + ROW_H + 2.0, W - 2.0 * PAD, 36.0), 12.5, MUTED);
         p.right(&format!("Blink {}", env!("CARGO_PKG_VERSION")), area(W - PAD - 200.0, FOOT_Y, 200.0, BUTTON_H), 12.0, false, 0x7E808D);
         return;
     }
@@ -486,9 +505,9 @@ mod tests {
     #[test]
     fn settings_buttons_fit() {
         for changing in [None, Some(Which::Share), Some(Which::Watch)] {
-            let s = Settings { keys: ["Ctrl+Shift+Alt+Page Down".into(), "F8".into()], changing, note: None, defaults: false };
+            let s = Settings { keys: ["Ctrl+Shift+Alt+Page Down".into(), "F8".into()], changing, note: None, defaults: false, smooth: true, sharing: false };
             let all = buttons(&Model { settings: Some(s), ..model(true, 2) });
-            assert_eq!(all.len(), 4);
+            assert_eq!(all.len(), 6);
             assert!(all.iter().all(|b| b.at.x >= PAD && b.at.x + b.at.w <= W - PAD + 0.1), "{all:?}");
         }
     }

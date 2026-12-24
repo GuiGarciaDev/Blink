@@ -3,7 +3,7 @@ use anyhow::{Context, Result};
 use std::mem::ManuallyDrop;
 use windows::{
     Win32::{
-        Foundation::{HMODULE, LUID, RECT},
+        Foundation::{HANDLE, HMODULE, LUID, RECT},
         Graphics::{Direct3D::*, Direct3D11::*, Dxgi::{Common::*, *}},
         Media::MediaFoundation::*,
     },
@@ -14,6 +14,7 @@ pub struct Gpu {
     pub device: ID3D11Device,
     vdev: ID3D11VideoDevice,
     vctx: ID3D11VideoContext,
+    fence: Option<(ID3D11DeviceContext4, ID3D11Fence)>,
     pub manager: IMFDXGIDeviceManager,
     pub luid: LUID,
     pub name: String,
@@ -62,7 +63,14 @@ impl Gpu {
             let manager: IMFDXGIDeviceManager = manager.context("no device manager")?;
             manager.ResetDevice(&device, token)?;
             let end = desc.Description.iter().position(|c| *c == 0).unwrap_or(128);
+            // Missing on very old systems; then work simply counts as finished at once.
+            let fence = (|| -> windows::core::Result<_> {
+                let mut f: Option<ID3D11Fence> = None;
+                device.cast::<ID3D11Device5>()?.CreateFence(0, D3D11_FENCE_FLAG_NONE, &mut f)?;
+                Ok((ctx.cast::<ID3D11DeviceContext4>()?, f.unwrap()))
+            })().ok();
             Ok(Self {
+                fence,
                 vdev: device.cast()?,
                 vctx: ctx.cast()?,
                 device,
@@ -71,6 +79,22 @@ impl Gpu {
                 name: String::from_utf16_lossy(&desc.Description[..end]),
             })
         }
+    }
+
+    /// Marks the end of the work handed over so far. `event` is set once the card has done it.
+    pub fn mark(&self, n: u64, event: HANDLE) -> Result<()> {
+        let Some((ctx, f)) = &self.fence else { return Ok(()) };
+        unsafe {
+            ctx.Signal(f, n)?;
+            f.SetEventOnCompletion(n, event)?;
+            ctx.Flush();
+        }
+        Ok(())
+    }
+
+    /// Has the card got past this mark?
+    pub fn reached(&self, n: u64) -> bool {
+        self.fence.as_ref().is_none_or(|(_, f)| unsafe { f.GetCompletedValue() } >= n)
     }
 
     pub fn texture(&self, w: u32, h: u32, format: DXGI_FORMAT, bind: D3D11_BIND_FLAG) -> Result<ID3D11Texture2D> {

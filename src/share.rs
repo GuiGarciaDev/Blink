@@ -104,7 +104,23 @@ static SEQ: AtomicU64 = AtomicU64::new(1);
 /// Test hook: encode even with nobody watching.
 pub static PRETEND_WATCHED: AtomicBool = AtomicBool::new(false);
 
+/// Pictures being converted by a busy graphics card at the same time. Waiting for each one before
+/// starting the next would lower the frame rate as soon as a game keeps the card busy.
+const IN_PROGRESS: usize = 3;
+
+/// A picture on its way to the encoder.
+struct Prepared {
+    slot: usize,
+    mark: u64,
+    captured_us: u64,
+    /// Windows must not reuse the original until the card has read it.
+    _source: Direct3D11CaptureFrame,
+}
+
 struct Encoder {
+    prepared: VecDeque<Prepared>,
+    mark: u64,
+    signal: Arc<Signal>,
     mft: IMFTransform,
     codec: ICodecAPI,
     events: Arc<Mutex<VecDeque<i32>>>,
@@ -183,23 +199,23 @@ impl Encoder {
             mft.SetOutputType(0, &out, 0)?;
             mft.SetInputType(0, &ty(&MFVideoFormat_NV12)?, 0)?;
 
-            let ring = (0..8)
+            let ring = (0..10)
                 .map(|_| g.texture(size.0, size.1, DXGI_FORMAT_NV12, D3D11_BIND_RENDER_TARGET | D3D11_BIND_VIDEO_ENCODER))
                 .collect::<Result<Vec<_>>>()?;
 
             // The encoder reports progress through a blocking call, so a helper thread listens.
             let events: Arc<Mutex<VecDeque<i32>>> = Arc::default();
-            let (q, generator) = (events.clone(), SendPtr(mft.cast::<IMFMediaEventGenerator>()?));
+            let (q, wake, generator) = (events.clone(), signal.clone(), SendPtr(mft.cast::<IMFMediaEventGenerator>()?));
             std::thread::spawn(move || {
                 while let Ok(e) = generator.get().GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0)) {
                     q.lock().unwrap().push_back(e.GetType().unwrap_or(0) as i32);
-                    signal.set();
+                    wake.set();
                 }
             });
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
             Ok(Self {
-                mft, codec, events, can_take: 0, header: vec![], ring, next: 0, blit: None, size,
+                prepared: VecDeque::new(), mark: 0, signal, mft, codec, events, can_take: 0, header: vec![], ring, next: 0, blit: None, size,
                 times: VecDeque::new(), started: Instant::now(), fps,
             })
         }
@@ -209,16 +225,34 @@ impl Encoder {
         let _ = unsafe { self.codec.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &(kbps * 1000).into()) };
     }
 
-    fn encode(&mut self, g: &Gpu, tex: &ID3D11Texture2D, content: (u32, u32), key: bool, captured_us: u64) -> Result<()> {
+    fn has_room(&self) -> bool {
+        self.prepared.len() < IN_PROGRESS
+    }
+
+    /// Asks the graphics card to scale and convert a picture, without waiting for it.
+    fn prepare(&mut self, g: &Gpu, (frame, tex): &(Direct3D11CaptureFrame, ID3D11Texture2D), content: (u32, u32), captured_us: u64) -> Result<()> {
         let mut d = D3D11_TEXTURE2D_DESC::default();
         unsafe { tex.GetDesc(&mut d) };
         if self.blit.as_ref().is_none_or(|b| b.size_in != (d.Width, d.Height)) {
             self.blit = Some(Blitter::new(g, (d.Width, d.Height), self.size, true)?);
         }
-        let slot = &self.ring[self.next];
+        let slot = self.next;
         self.next = (self.next + 1) % self.ring.len();
         let src = RECT { left: 0, top: 0, right: content.0 as i32, bottom: content.1 as i32 };
-        self.blit.as_ref().unwrap().blit(g, tex, 0, src, slot)?;
+        self.blit.as_ref().unwrap().blit(g, tex, 0, src, &self.ring[slot])?;
+        self.mark += 1;
+        g.mark(self.mark, self.signal.handle())?;
+        self.prepared.push_back(Prepared { slot, mark: self.mark, captured_us, _source: frame.clone() });
+        Ok(())
+    }
+
+    /// Gives the encoder the next picture if both are ready. True if it did.
+    fn submit(&mut self, g: &Gpu, key: bool) -> Result<bool> {
+        if self.can_take == 0 || !self.prepared.front().is_some_and(|p| g.reached(p.mark)) {
+            return Ok(false);
+        }
+        let Some(p) = self.prepared.pop_front() else { return Ok(false) };
+        let slot = &self.ring[p.slot];
         unsafe {
             if key {
                 let _ = self.codec.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &1u32.into());
@@ -232,8 +266,8 @@ impl Encoder {
             self.mft.ProcessInput(0, &s, 0)?;
         }
         self.can_take -= 1;
-        self.times.push_back(captured_us);
-        Ok(())
+        self.times.push_back(p.captured_us);
+        Ok(true)
     }
 
     /// Handles everything the encoder has reported, passing on finished frames.
@@ -405,8 +439,9 @@ pub fn run(
     let dxgi: IDXGIDevice = gpu.device.cast()?;
     let dev: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast()?;
     let format = DirectXPixelFormat::B8G8R8A8UIntNormalized;
-    // One is kept for encoding, so capture still has two to work with.
-    let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&dev, format, 3, size)?;
+    // Some are in use while the card converts them; capture needs two more to work with.
+    let buffers = IN_PROGRESS as i32 + 2;
+    let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&dev, format, buffers, size)?;
     let frame_signal = Arc::new(Signal::new());
     let fs = frame_signal.clone();
     pool.FrameArrived(&TypedEventHandler::new(move |_, _| {
@@ -451,7 +486,7 @@ pub fn run(
     while !ctl.stop.load(Ordering::Relaxed) {
         let watched = ctl.watchers.load(Ordering::Relaxed) > 0 || PRETEND_WATCHED.load(Ordering::Relaxed);
         let paused = ctl.pause.load(Ordering::Relaxed);
-        let wait = if dirty && watched && !paused && enc.can_take > 0 {
+        let wait = if dirty && watched && !paused && enc.has_room() {
             due.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000) as u32
         } else {
             500
@@ -478,7 +513,7 @@ pub fn run(
             latest = Some((f, tex));
             if now_size != size && now_size.Width > 0 && now_size.Height > 0 {
                 size = SizeInt32 { Width: now_size.Width, Height: now_size.Height };
-                pool.Recreate(&dev, format, 3, size)?;
+                pool.Recreate(&dev, format, buffers, size)?;
             }
             if first {
                 first = false;
@@ -499,10 +534,14 @@ pub fn run(
         }
         let now = Instant::now();
         // Someone who just started watching shouldn't wait for the next tick.
-        if let Some((_, tex)) = latest.as_ref().filter(|_| dirty && watched && !paused && enc.can_take > 0 && (key || now + EARLY >= due)) {
-            enc.encode(&gpu, tex, content, key, captured)?;
-            (dirty, key) = (false, false);
+        let hurry = key && enc.prepared.is_empty();
+        if let Some(l) = latest.as_ref().filter(|_| dirty && watched && !paused && enc.has_room() && (hurry || now + EARLY >= due)) {
+            enc.prepare(&gpu, l, content, captured)?;
+            dirty = false;
             due = (due + interval).max(now);
+        }
+        while enc.submit(&gpu, key)? {
+            key = false;
         }
     }
     let _ = session.Close();

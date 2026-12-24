@@ -1,5 +1,5 @@
 //! Tray icon, global hotkeys, on-screen badges, and the glue between everything.
-use crate::{audio::{self, PlayCtl}, chooser, code, code_ui::{self, Mode}, home::{self, Act}, keys::{self, Hotkey, Which}, log, net::*, picker, room::MAX_PEOPLE, share::{self, ShareCtl, Signal, Source}, viewer, win::*};
+use crate::{audio::{self, PlayCtl}, chooser, code, code_ui::{self, Mode}, home::{self, Act}, keys::{self, Hotkey, Which}, log, net::*, picker, profile::Video, room::MAX_PEOPLE, share::{self, ShareCtl, Signal, Source}, viewer, win::*};
 use anyhow::Result;
 use iroh::EndpointId;
 use std::{
@@ -241,7 +241,10 @@ struct Watching {
 
 pub struct Settings {
     pub name: String,
-    pub video: (u32, u32, u32),
+    /// How to share when "sharp" and when "smooth".
+    pub videos: [Video; 2],
+    /// Frame rate before picture quality.
+    pub smooth: bool,
     pub sound: bool,
     /// Tests only: with a shared window, send every app's sound as if sharing the screen.
     pub all_sound: bool,
@@ -295,7 +298,7 @@ impl App {
     /// Starts a capture thread that gets the GPU ready and then waits for a choice.
     fn prepare(&mut self, guess: Option<Source>) -> Sender<share::Start> {
         let (tx, rx) = channel();
-        let (net, video) = (self.net.clone(), self.set.video);
+        let (net, video) = (self.net.clone(), self.set.videos[self.set.smooth as usize]);
         std::thread::spawn(move || {
             let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
             let r = share::run(rx, guess, video, |f| net.send(Cmd::Video(f)));
@@ -508,6 +511,8 @@ impl App {
                 changing: self.changing,
                 note: self.note.clone(),
                 defaults: self.set.keys == keys::DEFAULTS,
+                smooth: self.set.smooth,
+                sharing: self.share.is_some(),
             }),
         }
     }
@@ -746,6 +751,10 @@ impl App {
                     keys::release(self.main, HK);
                     self.changing = Some(w);
                     self.note = None;
+                }
+                Act::Smooth(on) => {
+                    self.set.smooth = on;
+                    self.net.send(Cmd::SaveSmooth(on));
                 }
                 Act::ResetKeys => self.save_keys(keys::DEFAULTS),
             },
