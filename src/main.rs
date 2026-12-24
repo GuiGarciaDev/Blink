@@ -4,12 +4,14 @@ mod audio;
 mod code;
 mod code_ui;
 mod gpu;
+mod home;
 mod net;
 mod pattern;
 mod picker;
 mod profile;
 mod room;
 mod share;
+mod skin;
 mod ui;
 mod viewer;
 mod win;
@@ -77,6 +79,7 @@ fn start() -> Result<()> {
     }
     win::open_log(&dir);
     let set = ui::Settings {
+        name: profile.name().to_string(),
         video: profile.video(),
         sound: profile.sound(),
         all_sound: flag("--all-sound"),
@@ -93,6 +96,9 @@ fn start() -> Result<()> {
     })))?;
 
     // Test hooks: drive the app from the command line instead of the keyboard.
+    if flag("--window") {
+        post(UiMsg::Hello);
+    }
     if flag("--join-window") {
         post(UiMsg::JoinWindow);
     }

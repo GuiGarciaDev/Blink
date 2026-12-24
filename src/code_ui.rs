@@ -1,5 +1,5 @@
 //! The small window for entering an invite code, or showing a new one.
-use crate::{ui::{UiMsg, post}, win::*};
+use crate::{skin::{self, Look, Touch}, ui::{UiMsg, post}, win::*};
 use std::cell::RefCell;
 use windows::{
     Win32::{
@@ -95,8 +95,8 @@ pub fn open(mode: Mode, text: &str, status: &str) -> windows::core::Result<()> {
         let edit = child(w!("EDIT"), text, style, 10, (x + 8, y + 9, w - 16, h - 14), fonts[0])?;
         let draw = BS_OWNERDRAW as u32;
         let (ok, cancel) = if mode == Mode::Join { ("Join", "Cancel") } else { ("Copy", "Close") };
-        let button = child(w!("BUTTON"), ok, draw, OK, (176, 184, 106, 34), fonts[2])?;
-        child(w!("BUTTON"), cancel, draw, CANCEL, (290, 184, 106, 34), fonts[2])?;
+        let button = child(w!("BUTTON"), ok, draw, OK, (238, 194, 74, 28), fonts[2])?;
+        child(w!("BUTTON"), cancel, draw, CANCEL, (322, 194, 74, 28), fonts[2])?;
         STATE.set(Some(State {
             hwnd, edit, button, mode, status: status.into(), bad: false, scale, fonts,
             field: CreateSolidBrush(rgb(INPUT.0, INPUT.1, INPUT.2)),
@@ -159,8 +159,11 @@ fn paint(hwnd: HWND) {
             text(dc, head, area(24, 18, 372, 26), s.fonts[2], rgb(240, 240, 245), DT_LEFT | DT_VCENTER);
             text(dc, sub, area(24, 44, 372, 24), s.fonts[1], rgb(150, 152, 165), DT_LEFT | DT_VCENTER);
             let (x, y, w, h) = FIELD;
-            fill(dc, area(x - 1, y - 1, w + 2, h + 2), rgb(88, 130, 255));
-            fill(dc, area(x, y, w, h), rgb(INPUT.0, INPUT.1, INPUT.2));
+            let (fw, fh) = (w as f32, h as f32);
+            skin::draw(dc, area(x, y, w, h), s.scale, skin::BACK, |p| {
+                p.fill(skin::area(0.0, 0.0, fw, fh), 6.0, skin::INPUT);
+                p.outline(skin::area(0.0, 0.0, fw, fh), 6.0, skin::ACCENT);
+            });
             let c = if s.bad { rgb(255, 120, 120) } else { rgb(150, 200, 160) };
             let mut wide: Vec<u16> = s.status.encode_utf16().collect();
             let mut r = area(24, 140, 372, 42);
@@ -178,23 +181,12 @@ fn paint(hwnd: HWND) {
 }
 
 fn draw_button(d: &DRAWITEMSTRUCT) {
-    let main = d.CtlID as usize == OK;
-    let off = d.itemState.0 & 4 != 0; // ODS_DISABLED
-    let focus = d.itemState.0 & 16 != 0; // ODS_FOCUS
-    let back = match (main, off) {
-        (true, false) => rgb(70, 110, 235),
-        _ => rgb(50, 53, 65),
-    };
-    fill(d.hDC, d.rcItem, if focus { rgb(200, 210, 255) } else { back });
-    let i = 2;
-    let r = RECT { left: d.rcItem.left + i, top: d.rcItem.top + i, right: d.rcItem.right - i, bottom: d.rcItem.bottom - i };
-    fill(d.hDC, r, back);
     let mut b = [0u16; 32];
     let n = unsafe { GetWindowTextW(d.hwndItem, &mut b) } as usize;
     let label = String::from_utf16_lossy(&b[..n]);
-    if let Some(f) = with(|s| s.fonts[2]) {
-        text(d.hDC, &label, d.rcItem, f, if off { rgb(130, 132, 145) } else { rgb(245, 245, 250) }, DT_CENTER | DT_VCENTER);
-    }
+    let look = if d.CtlID as usize == OK { Look::Main } else { Look::Plain };
+    let Some(scale) = with(|s| s.scale) else { return };
+    skin::button(d.hDC, d.rcItem, scale, skin::BACK, &label, look, Touch::new(d.itemState.0, false));
 }
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {

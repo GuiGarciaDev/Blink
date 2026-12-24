@@ -1,0 +1,426 @@
+//! Blink's main window: share, watch, and see who is in the room.
+//! Closing it only hides it; Blink keeps running in the tray.
+use crate::{room::MAX_PEOPLE, skin::{self, *}, ui::{UiMsg, post}, win::*};
+use iroh::EndpointId;
+use std::cell::RefCell;
+use windows::{
+    Win32::{
+        Foundation::*,
+        Graphics::Gdi::*,
+        UI::{
+            Controls::DRAWITEMSTRUCT,
+            HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow},
+            Input::KeyboardAndMouse::*,
+            WindowsAndMessaging::*,
+        },
+    },
+    core::{Result, w},
+};
+
+/// What a button does.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Act {
+    Share,
+    Sound,
+    Watch(EndpointId),
+    Unwatch,
+    Invite,
+    Join,
+    Leave,
+    Remove(EndpointId),
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Person {
+    pub id: EndpointId,
+    pub name: String,
+    pub online: bool,
+    pub live: Option<String>,
+    pub watched: bool,
+}
+
+/// Everything the window shows.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Model {
+    pub me: String,
+    /// We created the room.
+    pub mine: bool,
+    pub people: Vec<Person>,
+    /// How many are watching us, if we're sharing.
+    pub live: Option<u32>,
+    pub sound: bool,
+    pub share_key: Option<&'static str>,
+    pub watch_key: Option<&'static str>,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+struct Button {
+    label: &'static str,
+    act: Act,
+    look: Look,
+    at: Area,
+    behind: Color,
+}
+
+#[derive(Clone)]
+struct State {
+    hwnd: HWND,
+    model: Model,
+    /// Real Windows buttons, reused as the content changes.
+    pool: Vec<HWND>,
+    shown: Vec<Button>,
+    hover: Option<usize>,
+}
+
+// Never held while calling Windows, which may call straight back into `wndproc`.
+thread_local!(static STATE: RefCell<Option<State>> = const { RefCell::new(None) });
+
+fn state() -> Option<State> {
+    STATE.with_borrow(|s| s.clone())
+}
+
+const W: f32 = 400.0;
+const H: f32 = 424.0;
+const PAD: f32 = 18.0;
+const CARD_AT: Area = area(PAD, 60.0, W - 2.0 * PAD, 66.0);
+const ROOM_Y: f32 = 142.0;
+const ROW_Y: f32 = 170.0;
+const ROW_H: f32 = 48.0;
+const FOOT_Y: f32 = 380.0;
+const BUTTON_H: f32 = 26.0;
+const GAP: f32 = 6.0;
+const FIRST_ID: usize = 100;
+const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_CLIPCHILDREN.0);
+pub const CLASS: windows::core::PCWSTR = w!("BlinkHome");
+
+fn width(label: &str) -> f32 {
+    (label.chars().count() as f32 * 7.0 + 22.0).max(52.0)
+}
+
+fn row(i: usize) -> Area {
+    area(PAD, ROW_Y + i as f32 * ROW_H, W - 2.0 * PAD, ROW_H)
+}
+
+fn buttons(m: &Model) -> Vec<Button> {
+    let mut out = vec![];
+    // Laid out from the right edge inwards. The first one is the most important.
+    let mut line = |y: f32, right: f32, behind, list: &[(&'static str, Act, Look)]| {
+        let mut x = right;
+        for (label, act, look) in list {
+            let w = width(label);
+            x -= w;
+            out.push(Button { label, act: *act, look: *look, at: area(x, y, w, BUTTON_H), behind });
+            x -= GAP;
+        }
+    };
+    let (y, right) = (CARD_AT.y + (CARD_AT.h - BUTTON_H) / 2.0, CARD_AT.x + CARD_AT.w - 14.0);
+    if m.live.is_some() {
+        line(y, right, CARD, &[("Stop", Act::Share, Look::Danger)]);
+    } else {
+        let sound = if m.sound { "Sound on" } else { "Sound off" };
+        line(y, right, CARD, &[("Share", Act::Share, Look::Main), (sound, Act::Sound, Look::Plain)]);
+    }
+    for (i, p) in m.people.iter().enumerate() {
+        let mut list = vec![];
+        if p.watched {
+            list.push(("Close", Act::Unwatch, Look::Plain));
+        } else if p.live.is_some() {
+            list.push(("Watch", Act::Watch(p.id), Look::Main));
+        }
+        if m.mine {
+            list.push(("Remove", Act::Remove(p.id), Look::Plain));
+        }
+        line(row(i + 1).y + (ROW_H - BUTTON_H) / 2.0, W - PAD, BACK, &list);
+    }
+    let people = m.people.len() + 1;
+    if m.mine && people < MAX_PEOPLE {
+        line(row(people).y + (ROW_H - BUTTON_H) / 2.0, W - PAD, BACK, &[("Invite", Act::Invite, Look::Main)]);
+    }
+    let foot = match (people, m.mine) {
+        (1, _) => ("Join with a code", Act::Join),
+        (_, true) => ("Close room", Act::Leave),
+        (_, false) => ("Leave room", Act::Leave),
+    };
+    line(FOOT_Y, PAD + width(foot.0), BACK, &[(foot.0, foot.1, Look::Plain)]);
+    out
+}
+
+fn paint(p: &Pen, m: &Model, buttons: &[Button]) {
+    // Where text on this line has to stop.
+    let until = |a: Area| {
+        let on_line = buttons.iter().filter(|b| b.at.y >= a.y && b.at.y < a.y + a.h);
+        on_line.map(|b| b.at.x).fold(a.x + a.w, f32::min) - 10.0
+    };
+    p.fill(area(PAD, 24.0, 12.0, 12.0), 6.0, if m.live.is_some() { RED } else { ACCENT });
+    p.left("BLINK", area(PAD + 21.0, 12.0, 120.0, 36.0), 22.0, true, TEXT);
+    let online = m.people.iter().filter(|p| p.online).count();
+    let status = match online {
+        0 => "no friends online".to_string(),
+        1 => "1 friend online".to_string(),
+        n => format!("{n} friends online"),
+    };
+    p.right(&status, area(W - PAD - 200.0, 12.0, 200.0, 36.0), 12.5, false, if online > 0 { GREEN } else { MUTED });
+
+    p.fill(CARD_AT, 7.0, CARD);
+    p.outline(CARD_AT, 7.0, if m.live.is_some() { RED } else { LINE });
+    let (head, sub) = match m.live {
+        Some(0) => ("You're live", "Nobody watching yet".to_string()),
+        Some(n) => ("You're live", format!("{n} watching")),
+        None => ("Share your screen", m.share_key.map_or("Pick a window or screen".into(), |k| format!("{k} from any app"))),
+    };
+    let x = CARD_AT.x + 14.0;
+    let w = until(CARD_AT) - x;
+    p.left(head, area(x, CARD_AT.y + 12.0, w, 22.0), 15.0, true, TEXT);
+    p.left(&sub, area(x, CARD_AT.y + 34.0, w, 20.0), 12.5, false, MUTED);
+
+    p.left("ROOM", area(PAD, ROOM_Y, 100.0, 22.0), 12.5, true, MUTED);
+    p.right(&format!("{} of {MAX_PEOPLE}", m.people.len() + 1), area(W - PAD - 100.0, ROOM_Y, 100.0, 22.0), 12.5, false, MUTED);
+    for i in 0..MAX_PEOPLE {
+        let r = row(i);
+        p.fill(area(r.x, r.y, r.w, 1.0), 0.0, 0x2A2C36);
+        let icon = area(r.x, r.y + 9.0, 30.0, 30.0);
+        let x = icon.x + icon.w + 11.0;
+        let w = until(r) - x;
+        let who = if i == 0 { None } else { m.people.get(i - 1) };
+        if i > 0 && who.is_none() {
+            p.outline(icon, 6.0, LINE);
+            p.left("Empty seat", area(x, r.y, w, r.h), 13.0, false, 0x6E707D);
+            continue;
+        }
+        let name = who.map_or(&m.me, |p| &p.name);
+        let (note, c) = match who {
+            None if m.mine && !m.people.is_empty() => ("You · room creator".to_string(), MUTED),
+            None => ("You".to_string(), MUTED),
+            Some(Person { live: Some(t), .. }) if t.is_empty() => ("Live".to_string(), RED),
+            Some(Person { live: Some(t), .. }) => (format!("Live · {t}"), RED),
+            Some(Person { online: true, .. }) => ("Online".to_string(), GREEN),
+            Some(_) => ("Offline".to_string(), MUTED),
+        };
+        let on = who.is_none_or(|p| p.online);
+        p.fill(icon, 6.0, if on { 0x34406E } else { 0x2A2C36 });
+        let letter: String = name.chars().take(1).flat_map(char::to_uppercase).collect();
+        p.centre(&letter, icon, 14.0, true, if on { 0xC8D4FF } else { MUTED });
+        p.left(name, area(x, r.y + 6.0, w, 19.0), 14.0, true, if on { TEXT } else { MUTED });
+        p.left(&note, area(x, r.y + 24.0, w, 17.0), 12.0, false, c);
+    }
+    let mut foot = format!("v{}", env!("CARGO_PKG_VERSION"));
+    if let Some(k) = m.watch_key {
+        foot = format!("{k} to watch  ·  {foot}");
+    }
+    p.right(&foot, area(W - PAD - 200.0, FOOT_Y, 200.0, BUTTON_H), 12.0, false, 0x7E808D);
+}
+
+fn scale(h: HWND) -> f32 {
+    unsafe { GetDpiForWindow(h) as f32 / 96.0 }
+}
+
+pub fn create(inst: HINSTANCE, model: Model) -> Result<HWND> {
+    unsafe {
+        let m = monitor_rect(MonitorFromPoint(cursor(), MONITOR_DEFAULTTOPRIMARY));
+        // Created on the right screen first, so Windows reports that screen's scale.
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE(0), CLASS, w!("Blink"), STYLE, m.left + 10, m.top + 10, 10, 10, None, None, Some(inst), None,
+        )?;
+        dark_title(hwnd);
+        let (w, h) = outer(scale(hwnd));
+        let (x, y) = (m.left + (m.right - m.left - w) / 2, m.top + (m.bottom - m.top - h) / 2);
+        let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        STATE.set(Some(State { hwnd, model, pool: vec![], shown: vec![], hover: None }));
+        sync();
+        Ok(hwnd)
+    }
+}
+
+fn outer(scale: f32) -> (i32, i32) {
+    let mut r = RECT { left: 0, top: 0, right: (W * scale) as i32, bottom: (H * scale) as i32 };
+    let _ = unsafe { AdjustWindowRectExForDpi(&mut r, STYLE, false, WINDOW_EX_STYLE(0), (96.0 * scale) as u32) };
+    (r.right - r.left, r.bottom - r.top)
+}
+
+pub fn open(hwnd: HWND) {
+    unsafe {
+        let _ = ShowWindow(hwnd, if IsIconic(hwnd).as_bool() { SW_RESTORE } else { SW_SHOW });
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+pub fn update(model: Model) {
+    let changed = STATE.with_borrow_mut(|s| {
+        s.as_mut().is_some_and(|s| {
+            let new = s.model != model;
+            s.model = model;
+            new
+        })
+    });
+    if changed {
+        sync();
+    }
+}
+
+/// Lets Tab, Enter, Space and Esc work. True if the message was handled.
+pub fn dialog_key(m: &MSG) -> bool {
+    let Some(h) = STATE.with_borrow(|s| s.as_ref().map(|s| s.hwnd)) else { return false };
+    unsafe { IsWindowVisible(h).as_bool() && IsDialogMessageW(h, m).as_bool() }
+}
+
+/// Brings the Windows buttons in line with the model.
+fn sync() {
+    let Some(mut s) = state() else { return };
+    let k = scale(s.hwnd);
+    s.shown = buttons(&s.model);
+    unsafe {
+        while s.pool.len() < s.shown.len() {
+            let id = HMENU((FIRST_ID + s.pool.len()) as _);
+            let style = WS_CHILD | WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32);
+            let Ok(b) = CreateWindowExW(WINDOW_EX_STYLE(0), w!("BUTTON"), w!(""), style, 0, 0, 1, 1, Some(s.hwnd), Some(id), None, None)
+            else { return };
+            s.pool.push(b);
+        }
+        let (pool, shown) = (s.pool.clone(), s.shown.clone());
+        STATE.set(Some(s.clone()));
+        for (i, h) in pool.iter().enumerate() {
+            let Some(b) = shown.get(i) else {
+                if GetFocus() == *h {
+                    let _ = SetFocus(Some(s.hwnd));
+                }
+                let _ = ShowWindow(*h, SW_HIDE);
+                continue;
+            };
+            let px = |v: f32| (v * k).round() as i32;
+            let _ = SetWindowTextW(*h, &wide(b.label));
+            let _ = SetWindowPos(*h, None, px(b.at.x), px(b.at.y), px(b.at.w), px(b.at.h), SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            let _ = InvalidateRect(Some(*h), None, false);
+        }
+        let _ = InvalidateRect(Some(s.hwnd), None, false);
+    }
+}
+
+fn set_hover(to: Option<usize>) {
+    let Some(s) = state() else { return };
+    if s.hover == to {
+        return;
+    }
+    STATE.with_borrow_mut(|x| x.as_mut().map(|x| x.hover = to));
+    unsafe {
+        for h in [s.hover, to].into_iter().flatten().filter_map(|i| s.pool.get(i)) {
+            let _ = InvalidateRect(Some(*h), None, false);
+        }
+        // Windows doesn't say when the mouse leaves a child window, so look now and then until it has.
+        if to.is_some() {
+            SetTimer(Some(s.hwnd), 1, 80, None);
+        } else {
+            let _ = KillTimer(Some(s.hwnd), 1);
+        }
+    }
+}
+
+fn press(i: usize) {
+    if let Some(act) = state().and_then(|s| s.shown.get(i).map(|b| b.act)) {
+        post(UiMsg::Act(act));
+    }
+}
+
+pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let dc = BeginPaint(hwnd, &mut ps);
+                let mut r = RECT::default();
+                let _ = GetClientRect(hwnd, &mut r);
+                if let Some(s) = state() {
+                    skin::draw(dc, r, scale(hwnd), BACK, |p| paint(p, &s.model, &s.shown));
+                }
+                let _ = EndPaint(hwnd, &ps);
+            }
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_DRAWITEM => {
+                let d = &*(lp.0 as *const DRAWITEMSTRUCT);
+                let i = (d.CtlID as usize).wrapping_sub(FIRST_ID);
+                if let Some(s) = state() && let Some(b) = s.shown.get(i) {
+                    let t = Touch::new(d.itemState.0, s.hover == Some(i));
+                    skin::button(d.hDC, d.rcItem, scale(hwnd), b.behind, b.label, b.look, t);
+                }
+                return LRESULT(1);
+            }
+            WM_SETCURSOR => {
+                let over = HWND(wp.0 as _);
+                set_hover(state().and_then(|s| s.pool.iter().position(|h| *h == over)));
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
+            WM_TIMER => {
+                let under = WindowFromPoint(cursor());
+                set_hover(state().and_then(|s| s.pool.iter().position(|h| *h == under)));
+            }
+            WM_COMMAND => match wp.0 & 0xffff {
+                // Enter goes to the focused button.
+                1 => {
+                    let f = GetFocus();
+                    if let Some(i) = state().and_then(|s| s.pool.iter().position(|h| *h == f)) {
+                        press(i);
+                    }
+                }
+                2 => post(UiMsg::CloseHome),
+                id if id >= FIRST_ID && wp.0 >> 16 == BN_CLICKED as usize => press(id - FIRST_ID),
+                _ => {}
+            },
+            WM_CLOSE => post(UiMsg::CloseHome),
+            WM_DPICHANGED => {
+                let r = *(lp.0 as *const RECT);
+                let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                sync();
+            }
+            _ => return DefWindowProcW(hwnd, msg, wp, lp),
+        }
+        LRESULT(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model(mine: bool, people: usize) -> Model {
+        let person = |i| Person {
+            id: iroh::SecretKey::generate().public(),
+            name: format!("Friend {i}"),
+            online: true,
+            live: Some("A game".into()),
+            watched: i == 0,
+        };
+        Model {
+            me: "Me".into(), mine, people: (0..people).map(person).collect(), live: None, sound: true,
+            share_key: Some("Ctrl+Shift+F9"), watch_key: None,
+        }
+    }
+
+    #[test]
+    fn buttons_fit_and_never_overlap() {
+        for mine in [true, false] {
+            for people in 0..MAX_PEOPLE {
+                for live in [None, Some(2)] {
+                    let all = buttons(&Model { live, ..model(mine, people) });
+                    for (i, a) in all.iter().enumerate() {
+                        let a = a.at;
+                        assert!(a.x >= PAD && a.x + a.w <= W - PAD + 0.1 && a.y + a.h <= H, "{a:?}");
+                        for b in &all[i + 1..] {
+                            let b = b.at;
+                            assert!(a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_creator_can_invite_and_remove() {
+        let has = |m: &Model, f: fn(&Act) -> bool| buttons(m).iter().any(|b| f(&b.act));
+        let invite = |a: &Act| *a == Act::Invite;
+        let remove = |a: &Act| matches!(a, Act::Remove(_));
+        assert!(has(&model(true, 1), invite) && has(&model(true, 1), remove));
+        assert!(!has(&model(false, 1), invite) && !has(&model(false, 1), remove));
+        assert!(!has(&model(true, MAX_PEOPLE - 1), invite), "the room is full");
+        assert!(has(&model(true, 0), |a| *a == Act::Join) && !has(&model(true, 1), |a| *a == Act::Join));
+    }
+}

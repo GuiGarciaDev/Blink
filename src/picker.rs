@@ -1,5 +1,5 @@
 //! The "what do you want to share?" menu, driven by single key presses.
-use crate::{share::Source, ui::{UiMsg, post}, win::*};
+use crate::{share::Source, skin, ui::{UiMsg, post}, win::*};
 use std::cell::RefCell;
 use windows::{
     Win32::{
@@ -250,7 +250,10 @@ fn paint(hwnd: HWND) {
                 if i == v.selected {
                     let b = v.px(3);
                     let o = RECT { left: r.left - b, top: r.top - b, right: r.right + b, bottom: r.bottom + b };
-                    fill(dc, o, rgb(88, 130, 255));
+                    skin::draw(dc, o, v.scale, skin::BACK, |p| {
+                        let (w, h) = ((o.right - o.left) as f32 / v.scale, (o.bottom - o.top) as f32 / v.scale);
+                        p.fill(skin::area(0.0, 0.0, w, h), skin::RADIUS, skin::ACCENT);
+                    });
                 }
                 fill(dc, r, rgb(12, 12, 16));
                 if let Some(bmp) = it.snapshot {

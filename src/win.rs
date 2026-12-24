@@ -53,9 +53,14 @@ pub fn monitor_rect(m: HMONITOR) -> RECT {
     i.rcMonitor
 }
 
+/// Blink's look for a normal title bar.
 pub fn dark_title(hwnd: HWND) {
+    set_icon(hwnd);
     let on: i32 = 1;
     let _ = unsafe { DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &on as *const _ as _, 4) };
+    // Same colour as the window below it. Windows 10 ignores this.
+    let back = rgb(24, 25, 31);
+    let _ = unsafe { DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &back as *const _ as _, 4) };
 }
 
 pub fn round_corners(hwnd: HWND) {
@@ -67,7 +72,7 @@ pub fn font(px: i32, bold: bool) -> HFONT {
     unsafe {
         CreateFontW(
             -px, 0, 0, 0, if bold { 600 } else { 400 }, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Segoe UI"),
+            CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Bahnschrift"),
         )
     }
 }
@@ -129,5 +134,31 @@ pub fn set_clipboard(hwnd: HWND, s: &str) -> windows::core::Result<()> {
         })();
         let _ = CloseClipboard();
         r
+    }
+}
+
+pub fn dot_icon() -> HICON {
+    let (mut and, mut xor) = (vec![0u8; 32 * 4], vec![0u8; 32 * 32 * 4]);
+    for y in 0..32i32 {
+        for x in 0..32i32 {
+            let d = (((x * 2 - 31).pow(2) + (y * 2 - 31).pow(2)) as f32).sqrt() / 2.0;
+            let i = (y * 32 + x) as usize;
+            let c: [u8; 4] = if d < 6.0 { [255, 255, 255, 255] } else if d < 15.0 { [255, 130, 88, 255] } else { [0; 4] };
+            xor[i * 4..i * 4 + 4].copy_from_slice(&c);
+            if d >= 15.0 {
+                and[i / 8] |= 0x80 >> (i % 8);
+            }
+        }
+    }
+    unsafe { CreateIcon(None, 32, 32, 1, 32, and.as_ptr(), xor.as_ptr()) }.unwrap_or_default()
+}
+
+/// Blink's icon in the title bar and taskbar.
+pub fn set_icon(hwnd: HWND) {
+    // Made once: every window of the app can share it.
+    static ICON: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+    let icon = *ICON.get_or_init(|| dot_icon().0 as isize);
+    for size in [ICON_SMALL, ICON_BIG] {
+        unsafe { SendMessageW(hwnd, WM_SETICON, Some(WPARAM(size as usize)), Some(LPARAM(icon))) };
     }
 }

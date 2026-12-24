@@ -15,12 +15,14 @@ If another app already uses a shortcut, Blink adds `Shift` or `Alt` to it. The t
 ## Rooms
 A room holds up to four people, including you. Everyone in it can share and watch.
 
-1. You: right-click the tray icon, choose **Invite a friend…**, and send or read out the code (like `K7QM-2XRD`).
+1. You: click **Invite** and send or read out the code (like `K7QM-2XRD`).
    Make a new code for each friend.
-2. Them: right-click their tray icon, choose **Join a room with a code…**, and type or paste it.
+2. Them: click **Join with a code** and type or paste it.
 
-Everyone needs the same version of Blink (shown next to **Quit** in the tray menu). There is no main window: look
-for the blue dot near the clock.
+The tray icon's right-click menu can do all of this too.
+
+Everyone needs a matching version of Blink (shown at the bottom of the window). Closing the window keeps Blink running:
+look for the blue dot near the clock.
 
 Each code works once and expires after 48 hours. After that everyone reconnects on their own. Only the person
 who created the room can invite or remove people, and you can be in one room at a time.
