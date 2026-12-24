@@ -1,0 +1,731 @@
+//! Tray icon, global hotkeys, on-screen badges, and the glue between everything.
+use crate::{audio::{self, PlayCtl}, code, code_ui::{self, Mode}, log, net::*, picker, room::MAX_PEOPLE, share::{self, ShareCtl, Signal, Source}, viewer, win::*};
+use anyhow::Result;
+use iroh::EndpointId;
+use std::{
+    cell::RefCell,
+    collections::VecDeque,
+    sync::{Arc, atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering}, mpsc::{Sender, channel}},
+    time::Instant,
+};
+use windows::{
+    Win32::{
+        Foundation::*,
+        Graphics::Gdi::*,
+        System::{Com::*, LibraryLoader::GetModuleHandleW},
+        UI::{HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+    },
+    core::{HSTRING, PCWSTR, w},
+};
+
+pub enum UiMsg {
+    ShareKey,
+    WatchKey,
+    TrayMenu,
+    Menu(u32),
+    /// The source, and whether to send its sound.
+    Picked(Source, bool),
+    ClosePicker,
+    HideToast,
+    Hello,
+    ShareEnded(Option<String>),
+    ViewerClosed(EndpointId, Option<String>),
+    Net(Event),
+    /// Test hooks.
+    Join(String),
+    CopyCode(String),
+    CloseCode,
+    /// Test hook: open the empty entry window.
+    JoinWindow,
+    Leave,
+    Invite,
+    Quit,
+}
+
+const WM_WAKE: u32 = WM_APP + 1;
+const WM_TRAY: u32 = WM_APP + 2;
+const WM_HELLO: u32 = WM_APP + 3;
+const HK_SHARE: i32 = 1;
+const HK_WATCH: i32 = 2;
+const M_SHARE: u32 = 10;
+const M_INVITE: u32 = 11;
+const M_JOIN: u32 = 12;
+const M_QUIT: u32 = 13;
+const M_LEAVE: u32 = 14;
+const M_FRIEND: u32 = 100;
+const M_REMOVE: u32 = 200;
+
+static MAIN: AtomicIsize = AtomicIsize::new(0);
+static QUEUE: std::sync::Mutex<VecDeque<UiMsg>> = std::sync::Mutex::new(VecDeque::new());
+
+/// Safe from any thread. Work happens in the main loop, never inside a window callback.
+pub fn post(m: UiMsg) {
+    QUEUE.lock().unwrap().push_back(m);
+    let h = MAIN.load(Ordering::Relaxed);
+    if h != 0 {
+        let _ = unsafe { PostMessageW(Some(HWND(h as _)), WM_WAKE, WPARAM(0), LPARAM(0)) };
+    }
+}
+
+/// 0.3.0 -> 300
+fn build_number() -> isize {
+    env!("CARGO_PKG_VERSION").split('.').filter_map(|p| p.parse::<isize>().ok()).fold(0, |n, p| n * 10 + p)
+}
+
+/// Handles Blink being opened while a copy is already running. True means this one should close.
+pub fn already_running() -> bool {
+    unsafe {
+        let Ok(h) = FindWindowW(w!("BlinkMain"), None) else { return false };
+        let ask = |greet: usize| {
+            let mut answer = 0usize;
+            SendMessageTimeoutW(h, WM_HELLO, WPARAM(greet), LPARAM(0), SMTO_ABORTIFHUNG, 1500, Some(&mut answer));
+            answer as isize
+        };
+        if ask(0) == build_number() {
+            ask(1);
+            return true;
+        }
+        let q = w!("Another version of Blink is still open.\n\nClose it and use this one instead?");
+        if MessageBoxW(None, q, w!("Blink"), MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND) != IDYES {
+            return true;
+        }
+        let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+        for _ in 0..50 {
+            if !IsWindow(Some(h)).as_bool() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        // Let it finish saving and free its network port.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        false
+    }
+}
+
+extern "system" fn mainproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_HOTKEY if wp.0 as i32 == HK_SHARE => post(UiMsg::ShareKey),
+        WM_HOTKEY if wp.0 as i32 == HK_WATCH => post(UiMsg::WatchKey),
+        WM_TRAY if lp.0 as u32 == WM_LBUTTONUP => post(UiMsg::ShareKey),
+        WM_TRAY if lp.0 as u32 == WM_RBUTTONUP => post(UiMsg::TrayMenu),
+        WM_HELLO => {
+            if wp.0 != 0 {
+                post(UiMsg::Hello);
+            }
+            return LRESULT(build_number());
+        }
+        WM_TIMER => post(UiMsg::HideToast),
+        WM_CLOSE | WM_ENDSESSION => post(UiMsg::Quit),
+        _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+    LRESULT(0)
+}
+
+/// A small label in the corner that never takes clicks and never shows up in the shared video.
+struct Badge {
+    hwnd: HWND,
+    slot: i32,
+}
+
+thread_local!(static BADGES: RefCell<Vec<(isize, String, COLORREF)>> = const { RefCell::new(vec![]) });
+
+impl Badge {
+    fn new(inst: HINSTANCE, slot: i32) -> Result<Self> {
+        unsafe {
+            let ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT;
+            let hwnd = CreateWindowExW(ex, w!("BlinkBadge"), w!(""), WS_POPUP, 0, 0, 10, 10, None, None, Some(inst), None)?;
+            SetLayeredWindowAttributes(hwnd, COLORREF(0), 235, LWA_ALPHA)?;
+            let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+            round_corners(hwnd);
+            Ok(Self { hwnd, slot })
+        }
+    }
+
+    fn show(&self, s: &str, dot: COLORREF) {
+        BADGES.with_borrow_mut(|b| {
+            b.retain(|x| x.0 != self.hwnd.0 as isize);
+            b.push((self.hwnd.0 as isize, s.to_string(), dot));
+        });
+        unsafe {
+            let k = GetDpiForWindow(self.hwnd) as i32;
+            let px = |v: i32| v * k / 96;
+            let f = font(px(15), true);
+            let dc = GetDC(Some(self.hwnd));
+            let w = text(dc, s, RECT::default(), f, COLORREF(0), DT_CALCRECT) .max(measure(dc, s, f)) + px(46);
+            ReleaseDC(Some(self.hwnd), dc);
+            let _ = DeleteObject(f.into());
+            let m = monitor_rect(MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY));
+            let y = m.top + px(16) + self.slot * px(46);
+            let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), m.right - w - px(16), y, w, px(38), SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            let _ = InvalidateRect(Some(self.hwnd), None, true);
+        }
+    }
+
+    fn hide(&self) {
+        let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+    }
+}
+
+fn measure(dc: HDC, s: &str, f: HFONT) -> i32 {
+    unsafe {
+        let old = SelectObject(dc, f.into());
+        let mut r = RECT::default();
+        let mut w: Vec<u16> = s.encode_utf16().collect();
+        DrawTextW(dc, &mut w, &mut r, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(dc, old);
+        r.right
+    }
+}
+
+extern "system" fn badgeproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        if msg != WM_PAINT {
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        let mut ps = PAINTSTRUCT::default();
+        let dc = BeginPaint(hwnd, &mut ps);
+        BADGES.with_borrow(|b| {
+            let Some((_, s, dot)) = b.iter().find(|x| x.0 == hwnd.0 as isize) else { return };
+            let k = GetDpiForWindow(hwnd) as i32;
+            let px = |v: i32| v * k / 96;
+            let mut r = RECT::default();
+            let _ = GetClientRect(hwnd, &mut r);
+            fill(dc, r, rgb(24, 25, 31));
+            let b = CreateSolidBrush(*dot);
+            let old = SelectObject(dc, b.into());
+            let c = r.bottom / 2;
+            let _ = Ellipse(dc, px(14), c - px(5), px(24), c + px(5));
+            SelectObject(dc, old);
+            let _ = DeleteObject(b.into());
+            let f = font(px(15), true);
+            r.left = px(32);
+            text(dc, s, r, f, rgb(240, 240, 245), DT_LEFT | DT_VCENTER);
+            let _ = DeleteObject(f.into());
+        });
+        let _ = EndPaint(hwnd, &ps);
+        LRESULT(0)
+    }
+}
+
+struct FriendView {
+    id: EndpointId,
+    name: String,
+    online: bool,
+    live: Option<String>,
+}
+
+struct Watching {
+    id: EndpointId,
+    stop: Arc<AtomicBool>,
+    signal: Arc<Signal>,
+    play: Arc<PlayCtl>,
+}
+
+pub struct Settings {
+    pub video: (u32, u32, u32),
+    pub sound: bool,
+    /// Tests only: with a shared window, send every app's sound as if sharing the screen.
+    pub all_sound: bool,
+    pub hotkeys: bool,
+    pub private: bool,
+    pub auto_watch: bool,
+    pub background: bool,
+}
+
+struct App {
+    net: Net,
+    set: Settings,
+    main: HWND,
+    /// The shortcuts that were free, if any.
+    share_key: Option<&'static str>,
+    watch_key: Option<&'static str>,
+    picker: HWND,
+    live: Badge,
+    toast: Badge,
+    /// We created this room, so we can invite and remove people.
+    mine: bool,
+    friends: Vec<FriendView>,
+    share: Option<Arc<ShareCtl>>,
+    /// A warmed-up capture thread, while the menu is open.
+    prepared: Option<Sender<share::Start>>,
+    watching: Option<Watching>,
+}
+
+const RED: COLORREF = COLORREF(0x003C3CF0);
+const BLUE: COLORREF = COLORREF(0x00FF8258);
+
+impl App {
+    fn say(&self, s: &str) {
+        log!("ui: {s}");
+        self.toast.show(s, BLUE);
+        unsafe { SetTimer(Some(self.main), 1, 6000, None) };
+    }
+
+    /// Starts a capture thread that gets the GPU ready and then waits for a choice.
+    fn prepare(&mut self, guess: Option<Source>) -> Sender<share::Start> {
+        let (tx, rx) = channel();
+        let (net, video) = (self.net.clone(), self.set.video);
+        std::thread::spawn(move || {
+            let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            let r = share::run(rx, guess, video, |f| net.send(Cmd::Video(f)));
+            post(UiMsg::ShareEnded(r.err().map(|e| format!("Sharing stopped: {e:#}"))));
+        });
+        tx
+    }
+
+    fn start_share(&mut self, s: Source, sound: bool) {
+        self.stop_share();
+        let ctl = ShareCtl::new();
+        let title: String = if self.set.private { "test".into() } else { picker::title_of(s) };
+        self.net.send(Cmd::ShareStart { title, ctl: ctl.clone() });
+        let ready = match self.prepared.take() {
+            Some(p) => p,
+            None => self.prepare(None),
+        };
+        let _ = ready.send((s, ctl.clone()));
+        if sound {
+            let from = if self.set.all_sound { Source::Monitor(0) } else { s };
+            let (net, c) = (self.net.clone(), ctl.clone());
+            std::thread::spawn(move || {
+                let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+                if let Err(e) = audio::capture(from, c, |s| net.send(Cmd::Sound(s))) {
+                    log!("sound: capture stopped: {e:#}");
+                }
+            });
+        }
+        self.share = Some(ctl);
+        self.live.show("LIVE  ·  nobody watching yet", RED);
+    }
+
+    fn close_picker(&mut self) {
+        picker::hide(self.picker);
+        self.prepared = None;
+    }
+
+    fn stop_share(&mut self) {
+        if let Some(c) = self.share.take() {
+            c.stop();
+            self.net.send(Cmd::ShareStop);
+            self.live.hide();
+        }
+    }
+
+    fn watch(&mut self, id: EndpointId) {
+        self.unwatch();
+        let Some(f) = self.friends.iter().find(|f| f.id == id) else { return };
+        let (tx, rx) = channel();
+        let (stop, signal) = (Arc::new(AtomicBool::new(false)), Arc::new(Signal::new()));
+        let s = signal.clone();
+        let (sound_tx, sound_rx) = channel();
+        *self.net.sink.lock().unwrap() = Some(Sink::new(
+            id,
+            Box::new(move |f| {
+                let _ = tx.send(f);
+                s.set();
+            }),
+            Box::new(move |p| drop(sound_tx.send(p))),
+        ));
+        let play = Arc::new(PlayCtl {
+            stop: AtomicBool::new(false),
+            volume: AtomicU32::new(100),
+            silent: self.set.background,
+        });
+        let p = play.clone();
+        std::thread::spawn(move || {
+            let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            if let Err(e) = audio::play(sound_rx, p) {
+                log!("sound: playback stopped: {e:#}");
+            }
+        });
+        // Ask right away: the first picture travels while the window is still being created.
+        self.net.send(Cmd::Watch(id));
+        let o = viewer::Options {
+            title: format!("{} – Blink", f.name),
+            asked_at: Instant::now(),
+            stop: stop.clone(),
+            signal: signal.clone(),
+            play: play.clone(),
+            background: self.set.background,
+        };
+        let net = self.net.clone();
+        std::thread::spawn(move || {
+            let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            let r = viewer::run(o, rx, || net.send(Cmd::Internal(Internal::AskKey(id))));
+            post(UiMsg::ViewerClosed(id, r.err().map(|e| format!("Can't show the video: {e:#}"))));
+        });
+        self.watching = Some(Watching { id, stop, signal, play });
+    }
+
+    fn unwatch(&mut self) {
+        if let Some(w) = self.watching.take() {
+            w.stop.store(true, Ordering::Relaxed);
+            w.signal.set();
+            w.play.stop.store(true, Ordering::Relaxed);
+            *self.net.sink.lock().unwrap() = None;
+            self.net.send(Cmd::Unwatch(w.id));
+        }
+    }
+
+    fn join_window(&self, text: &str) {
+        let note = if text.is_empty() { "" } else { "Filled in from what you copied." };
+        if let Err(e) = code_ui::open(Mode::Join, text, note) {
+            self.say(&format!("Couldn't open the window: {e}"));
+        }
+    }
+
+    fn confirm(&self, q: &str) -> bool {
+        unsafe { MessageBoxW(Some(self.main), &wide(q), w!("Blink"), MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND) == IDYES }
+    }
+
+    fn menu(&self) {
+        unsafe {
+            let Ok(m) = CreatePopupMenu() else { return };
+            let add = |id: u32, s: &str, flags| {
+                let _ = AppendMenuW(m, flags, id as usize, &HSTRING::from(s));
+            };
+            let share = if self.share.is_some() { "Stop sharing" } else { "Share…" };
+            add(M_SHARE, &format!("{share}\t{}", self.share_key.unwrap_or("")), MF_STRING);
+            let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
+            let people = self.friends.len() + 1;
+            add(0, &format!("Room: {people} of {MAX_PEOPLE} people"), MF_GRAYED);
+            for (i, f) in self.friends.iter().enumerate() {
+                let (s, fl) = match (&f.live, f.online) {
+                    (Some(_), _) => (format!("● Watch {}", f.name), MF_STRING),
+                    (None, true) => (format!("{}  (online)", f.name), MF_GRAYED),
+                    (None, false) => (format!("{}  (offline)", f.name), MF_GRAYED),
+                };
+                add(M_FRIEND + i as u32, &s, fl);
+            }
+            let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
+            let on = |yes| if yes { MF_STRING } else { MF_GRAYED };
+            let invite = if !self.mine {
+                "Only the room's creator can invite"
+            } else if people >= MAX_PEOPLE {
+                "The room is full"
+            } else {
+                "Invite a friend…"
+            };
+            add(M_INVITE, invite, on(self.mine && people < MAX_PEOPLE));
+            if people == 1 {
+                add(M_JOIN, "Join a room with a code…", MF_STRING);
+            } else {
+                if self.mine && let Ok(sub) = CreatePopupMenu() {
+                    for (i, f) in self.friends.iter().enumerate() {
+                        let _ = AppendMenuW(sub, MF_STRING, (M_REMOVE + i as u32) as usize, &HSTRING::from(&f.name));
+                    }
+                    let _ = AppendMenuW(m, MF_POPUP, sub.0 as usize, w!("Remove from the room"));
+                }
+                add(M_LEAVE, if self.mine { "Close this room" } else { "Leave this room" }, MF_STRING);
+            }
+            let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
+            add(M_QUIT, &format!("Quit Blink {}", env!("CARGO_PKG_VERSION")), MF_STRING);
+            let p = cursor();
+            let _ = SetForegroundWindow(self.main);
+            let c = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, None, self.main, None);
+            let _ = DestroyMenu(m);
+            if c.0 != 0 {
+                post(UiMsg::Menu(c.0 as u32));
+            }
+        }
+    }
+
+    fn net_event(&mut self, e: Event) {
+        match e {
+            Event::Invite(code) => match std::env::var_os("BLINK_INVITE_FILE") {
+                Some(p) => {
+                    use std::io::Write;
+                    let f = std::fs::OpenOptions::new().create(true).append(true).open(p);
+                    let _ = f.and_then(|mut f| writeln!(f, "{code}"));
+                    if std::env::var_os("BLINK_TEST_CAPTURE").is_some() {
+                        let _ = code_ui::open(Mode::Invite, &code, "Copied. Paste it in a chat.");
+                    }
+                }
+                None => {
+                    let note = if set_clipboard(self.main, &code).is_ok() { "Copied. Paste it in a chat." } else { "" };
+                    if code_ui::open(Mode::Invite, &code, note).is_err() {
+                        self.say(&format!("Your invite code: {code}"));
+                    }
+                }
+            },
+            Event::Joined { name, mine: true } => {
+                if code_ui::mode() == Some(Mode::Invite) {
+                    code_ui::close();
+                }
+                self.say(&format!("{name} joined your room"));
+            }
+            Event::Joined { name, mine: false } => {
+                code_ui::close();
+                self.say(&format!("You joined {name}'s room"));
+            }
+            Event::Removed => self.say("You're no longer in that room"),
+            Event::Room { mine, others } => {
+                self.mine = mine;
+                let mut old = std::mem::take(&mut self.friends);
+                for (id, name) in others {
+                    let known = old.iter().position(|f| f.id == id).map(|i| old.swap_remove(i));
+                    let (online, live) = known.map_or((false, None), |f| (f.online, f.live));
+                    self.friends.push(FriendView { id, name, online, live });
+                }
+            }
+            Event::Problem(s) if code_ui::mode() == Some(Mode::Join) => {
+                log!("ui: {s}");
+                code_ui::status(&s, true, false);
+            }
+            Event::Problem(s) => self.say(&s),
+            Event::Online { id, name } => {
+                if let Some(f) = self.friends.iter_mut().find(|f| f.id == id) {
+                    f.online = true;
+                    f.name = name;
+                }
+            }
+            Event::Offline { id } => {
+                self.ended(id);
+                if let Some(f) = self.friends.iter_mut().find(|f| f.id == id) {
+                    f.online = false;
+                }
+            }
+            Event::Live { id, title } => {
+                let Some(f) = self.friends.iter_mut().find(|f| f.id == id) else { return };
+                let name = f.name.clone();
+                // A second connection to the same friend repeats the news.
+                if f.live.replace(title).is_some() {
+                    return;
+                }
+                if self.set.auto_watch {
+                    self.watch(id);
+                } else {
+                    match self.watch_key {
+                        Some(k) => self.say(&format!("{name} is live  ·  {k} to watch")),
+                        None => self.say(&format!("{name} is live  ·  right-click the blue dot to watch")),
+                    }
+                }
+            }
+            Event::Ended { id } => self.ended(id),
+            Event::Watchers(n) => {
+                log!("share: {n} watching");
+                if self.share.is_some() {
+                    let s = if n == 0 { "nobody watching".into() } else { format!("{n} watching") };
+                    self.live.show(&format!("LIVE  ·  {s}"), RED);
+                }
+            }
+        }
+    }
+
+    fn ended(&mut self, id: EndpointId) {
+        if let Some(f) = self.friends.iter_mut().find(|f| f.id == id) {
+            f.live = None;
+        }
+        if self.watching.as_ref().is_some_and(|w| w.id == id) {
+            self.unwatch();
+        }
+    }
+
+    /// Returns false when it's time to quit.
+    fn handle(&mut self, m: UiMsg) -> bool {
+        match m {
+            UiMsg::ShareKey => {
+                if self.share.is_some() {
+                    self.stop_share();
+                } else if picker::is_open() {
+                    self.close_picker();
+                } else {
+                    let t = Instant::now();
+                    picker::show(self.picker, self.set.private, self.set.sound);
+                    log!("ui: picker open in {:?}", t.elapsed());
+                    self.prepared = Some(self.prepare(picker::first()));
+                }
+            }
+            UiMsg::WatchKey => {
+                if self.watching.is_some() {
+                    self.unwatch();
+                } else if let Some(id) = self.friends.iter().rev().find(|f| f.live.is_some()).map(|f| f.id) {
+                    self.watch(id);
+                } else {
+                    self.say("Nobody is live right now");
+                }
+            }
+            UiMsg::Picked(s, sound) => {
+                picker::hide(self.picker);
+                self.set.sound = sound;
+                self.start_share(s, sound);
+            }
+            UiMsg::ClosePicker => self.close_picker(),
+            UiMsg::Hello => {
+                let how = self.share_key.map_or("click the icon to share".into(), |k| format!("{k} to share"));
+                self.say(&format!("Blink is running  ·  {how}  ·  icon near the clock"));
+            }
+            UiMsg::HideToast => {
+                self.toast.hide();
+                let _ = unsafe { KillTimer(Some(self.main), 1) };
+            }
+            UiMsg::ShareEnded(problem) => {
+                // Only the current share matters; cancelled menus and old shares end here too.
+                if self.share.as_ref().is_some_and(|c| problem.is_some() || c.stopped()) {
+                    self.stop_share();
+                }
+                if let Some(p) = problem {
+                    self.say(&p);
+                }
+            }
+            UiMsg::ViewerClosed(id, problem) => {
+                if self.watching.as_ref().is_some_and(|w| w.id == id && !w.stop.load(Ordering::Relaxed)) {
+                    self.unwatch();
+                }
+                if let Some(p) = problem {
+                    self.say(&p);
+                }
+            }
+            UiMsg::Net(e) => self.net_event(e),
+            UiMsg::TrayMenu => self.menu(),
+            UiMsg::Menu(M_SHARE) => post(UiMsg::ShareKey),
+            UiMsg::Menu(M_INVITE) | UiMsg::Invite => self.net.send(Cmd::NewInvite),
+            UiMsg::Menu(M_JOIN) => {
+                // Fill the code in if it happens to be the last thing copied.
+                let copied = clipboard_text(self.main).and_then(|t| code::find(&t));
+                self.join_window(&copied.map_or(String::new(), |c| code::pretty(&c)));
+            }
+            UiMsg::Menu(M_QUIT) | UiMsg::Quit => return false,
+            UiMsg::Menu(M_LEAVE) => {
+                let q = if self.mine { "Close this room and disconnect everyone in it?" } else { "Leave this room? You'll need a new invite to come back." };
+                if self.confirm(q) {
+                    self.net.send(Cmd::Leave);
+                }
+            }
+            UiMsg::Menu(i) if i >= M_REMOVE => {
+                let who = self.friends.get((i - M_REMOVE) as usize).map(|f| (f.id, f.name.clone()));
+                if let Some((id, name)) = who && self.confirm(&format!("Remove {name} from the room?")) {
+                    self.net.send(Cmd::Remove(id));
+                }
+            }
+            UiMsg::Leave => self.net.send(Cmd::Leave),
+            UiMsg::Menu(i) => {
+                if let Some(id) = self.friends.get((i - M_FRIEND) as usize).map(|f| f.id) {
+                    self.watch(id);
+                }
+            }
+            UiMsg::Join(c) => {
+                code_ui::status("Looking for your friend…", false, true);
+                self.net.send(Cmd::Join(c));
+            }
+            UiMsg::CopyCode(c) => match set_clipboard(self.main, &c) {
+                Ok(()) => code_ui::status("Copied. Paste it in a chat.", false, false),
+                Err(e) => code_ui::status(&format!("Couldn't copy: {e}"), true, false),
+            },
+            UiMsg::CloseCode => code_ui::close(),
+            UiMsg::JoinWindow => self.join_window(""),
+        }
+        true
+    }
+}
+
+/// Takes the first free shortcut, because other apps may already use the usual one.
+fn hotkey(main: HWND, id: i32, key: VIRTUAL_KEY, names: [&'static str; 3]) -> Option<&'static str> {
+    let mods = [MOD_CONTROL, MOD_CONTROL | MOD_SHIFT, MOD_CONTROL | MOD_ALT];
+    let free = mods.iter().zip(names).find(|(m, _)| {
+        unsafe { RegisterHotKey(Some(main), id, **m | MOD_NOREPEAT, key.0 as u32) }.is_ok()
+    });
+    free.map(|(_, name)| name)
+}
+
+fn tray(hwnd: HWND, add: bool, key: Option<&str>) {
+    unsafe {
+        let mut d = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: 1,
+            uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+            uCallbackMessage: WM_TRAY,
+            hIcon: dot_icon(),
+            ..Default::default()
+        };
+        for (a, b) in d.szTip.iter_mut().zip(key.map_or("Blink".into(), |k| format!("Blink – {k} to share")).encode_utf16()) {
+            *a = b;
+        }
+        let _ = Shell_NotifyIconW(if add { NIM_ADD } else { NIM_DELETE }, &d);
+    }
+}
+
+fn dot_icon() -> HICON {
+    let (mut and, mut xor) = (vec![0u8; 32 * 4], vec![0u8; 32 * 32 * 4]);
+    for y in 0..32i32 {
+        for x in 0..32i32 {
+            let d = (((x * 2 - 31).pow(2) + (y * 2 - 31).pow(2)) as f32).sqrt() / 2.0;
+            let i = (y * 32 + x) as usize;
+            let c: [u8; 4] = if d < 6.0 { [255, 255, 255, 255] } else if d < 15.0 { [255, 130, 88, 255] } else { [0; 4] };
+            xor[i * 4..i * 4 + 4].copy_from_slice(&c);
+            if d >= 15.0 {
+                and[i / 8] |= 0x80 >> (i % 8);
+            }
+        }
+    }
+    unsafe { CreateIcon(None, 32, 32, 1, 32, and.as_ptr(), xor.as_ptr()) }.unwrap_or_default()
+}
+
+pub fn run(net: Net, set: Settings, started: Instant) -> Result<()> {
+    unsafe {
+        let inst: HINSTANCE = GetModuleHandleW(None)?.into();
+        let class = |name, proc: WNDPROC| {
+            let c = WNDCLASSW {
+                lpfnWndProc: proc,
+                hInstance: inst,
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                lpszClassName: name,
+                ..Default::default()
+            };
+            RegisterClassW(&c);
+        };
+        class(w!("BlinkMain"), Some(mainproc));
+        class(w!("BlinkBadge"), Some(badgeproc));
+        class(picker::CLASS, Some(picker::wndproc));
+        let main = CreateWindowExW(WINDOW_EX_STYLE(0), w!("BlinkMain"), w!("Blink"), WS_POPUP, 0, 0, 0, 0, None, None, Some(inst), None)?;
+        let pick = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW, picker::CLASS, w!("Blink – choose what to share"), WS_POPUP,
+            0, 0, 10, 10, None, None, Some(inst), None,
+        )?;
+        round_corners(pick);
+        if !set.private {
+            let _ = SetWindowDisplayAffinity(pick, WDA_EXCLUDEFROMCAPTURE);
+        }
+        MAIN.store(main.0 as isize, Ordering::Relaxed);
+        let (mut share_key, mut watch_key) = (None, None);
+        if set.hotkeys {
+            share_key = hotkey(main, HK_SHARE, VK_F9, ["Ctrl+F9", "Ctrl+Shift+F9", "Ctrl+Alt+F9"]);
+            watch_key = hotkey(main, HK_WATCH, VK_F10, ["Ctrl+F10", "Ctrl+Shift+F10", "Ctrl+Alt+F10"]);
+            log!("ui: shortcuts: share {share_key:?}, watch {watch_key:?}");
+        }
+        tray(main, true, share_key);
+        let mut app = App {
+            net, main, share_key, watch_key, picker: pick, live: Badge::new(inst, 0)?, toast: Badge::new(inst, 1)?,
+            mine: true, friends: vec![], share: None, prepared: None, watching: None, set,
+        };
+        // There is no main window, so say that it worked.
+        if !app.set.background {
+            post(UiMsg::Hello);
+        }
+        log!("ui: ready {:?} after launch", started.elapsed());
+
+        let mut msg = MSG::default();
+        'main: loop {
+            loop {
+                let Some(m) = QUEUE.lock().unwrap().pop_front() else { break };
+                if !app.handle(m) {
+                    break 'main;
+                }
+            }
+            if !GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                break;
+            }
+            if code_ui::dialog_key(&msg) {
+                continue;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        app.stop_share();
+        app.unwatch();
+        tray(main, false, None);
+    }
+    // Give the goodbye messages a moment to leave.
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    Ok(())
+}
