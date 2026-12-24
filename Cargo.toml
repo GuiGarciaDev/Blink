@@ -2,6 +2,7 @@
 name = "blink"
 version = "0.8.0"
 edition = "2024"
+license = "MIT"
 
 [dependencies]
 anyhow = "1"

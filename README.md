@@ -132,6 +132,11 @@ The app ends up in `target\release\blink.exe`. Run the tests with `cargo test`. 
 
 Found a problem or have an idea? [Open an issue](https://github.com/GuiGarciaDev/Blink/issues). Bug reports and pull requests are welcome.
 
+## License
+
+Blink is open source under the [MIT License](LICENSE): use it, change it and share it, as long as you keep the copyright notice.
+The libraries inside `Blink.exe` have their own licenses, listed in `THIRD-PARTY-LICENSES.txt` on the [download page](https://github.com/GuiGarciaDev/Blink/releases/latest).
+
 ## Em português
 
 O Blink mostra a sua tela e o som do jogo para até três amigos, direto do seu PC para o deles, sem conta e sem servidor no meio do vídeo.
