@@ -476,7 +476,7 @@ pub fn play(rx: Receiver<Sound>, ctl: Arc<PlayCtl>) -> Result<()> {
             let r = out.fill(|buf| {
                 j.pull(buf, alive);
                 let v = if ctl.silent { 0.0 } else { vol };
-                buf.iter_mut().for_each(|s| *s *= v);
+                buf.iter_mut().for_each(|s| *s = (*s * v).clamp(-1.0, 1.0));
             });
             match r {
                 Ok(q) => report.device = q,

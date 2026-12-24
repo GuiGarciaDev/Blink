@@ -2,7 +2,7 @@
 //!
 //! Friends stay connected while the app runs, so sharing starts without any connection setup.
 //! Relay servers may help two PCs find each other, but video is only ever sent on a direct path.
-use crate::{audio::Sound, code, keys::Hotkey, log, profile::Profile, room::{MAX_PEOPLE, Member, clean_name}, share::{Frame, ShareCtl}};
+use crate::{audio::Sound, code, keys::Hotkey, log, profile::Profile, rate::{Queue, Rate}, room::{MAX_PEOPLE, Member, clean_name}, share::{Frame, ShareCtl}};
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::{BufMut, Bytes, BytesMut};
 use iroh::{
@@ -54,6 +54,7 @@ pub enum Cmd {
     Leave,
     Remove(EndpointId),
     SaveKeys([Hotkey; 2]),
+    SaveVolumes(Vec<(EndpointId, u32)>),
     Internal(Internal),
 }
 
@@ -69,6 +70,8 @@ pub enum Internal {
     JoinFailed(String),
     /// A short code was published (or not) and can be handed out.
     CodeReady { code: String, result: Result<String> },
+    /// Time to check whether the connection keeps up.
+    CheckRate,
     /// Time to publish waiting codes again.
     Republish,
     /// The viewer lost track and needs a full picture.
@@ -184,6 +187,7 @@ struct Peer {
     in_flight: Arc<Mutex<BTreeMap<u64, Instant>>>,
     no_direct_since: Option<Instant>,
     warned: bool,
+    queue: Queue,
 }
 
 struct Actor {
@@ -198,6 +202,7 @@ struct Actor {
     codes: Option<PkarrRelayClient>,
     redial: HashMap<EndpointId, tokio::task::AbortHandle>,
     share: Option<(String, Arc<ShareCtl>)>,
+    rate: Option<Rate>,
     tx: UnboundedSender<Cmd>,
     sink: SharedSink,
     events: Box<dyn Fn(Event) + Send>,
@@ -265,6 +270,7 @@ pub async fn start(
         codes,
         redial: HashMap::new(),
         share: None,
+        rate: None,
         tx: tx.clone(),
         sink: sink.clone(),
         events,
@@ -351,6 +357,13 @@ impl Actor {
                 Cmd::NewInvite => self.new_invite(),
                 Cmd::Join(code) => self.join(&code),
                 Cmd::ShareStart { title, ctl } => {
+                    self.rate = Some(Rate::new(self.profile.video().0, Instant::now()));
+                    let (tx, c) = (self.tx.clone(), ctl.clone());
+                    tokio::spawn(async move {
+                        while !c.stopped() && tx.send(Cmd::Internal(Internal::CheckRate)).is_ok() {
+                            tokio::time::sleep(Duration::from_millis(15)).await;
+                        }
+                    });
                     self.share = Some((title.clone(), ctl));
                     for p in self.peers.values_mut() {
                         p.watching = false;
@@ -376,6 +389,7 @@ impl Actor {
                     self.profile.drop_invites();
                     self.room_changed(Duration::ZERO);
                 }
+                Cmd::SaveVolumes(v) => self.profile.set_volumes(v),
                 Cmd::SaveKeys(k) => {
                     if let Err(e) = self.profile.set_keys(k) {
                         self.emit(Event::Problem(format!("Couldn't save the shortcuts: {e}")));
@@ -574,6 +588,7 @@ impl Actor {
                     self.emit(Event::Problem("Couldn't create a code. Check your internet connection".into()));
                 }
             },
+            Internal::CheckRate => self.check_rate(),
             Internal::Republish => {
                 let (codes, client, me) = (self.profile.open_codes(), self.codes.clone(), self.ep.id());
                 if let Some(client) = client.filter(|_| self.profile.room().is_mine()) {
@@ -718,6 +733,27 @@ impl Actor {
         }
     }
 
+    /// Adjusts the bitrate to what the connection takes without making anything else wait.
+    fn check_rate(&mut self) {
+        let (Some((_, ctl)), Some(rate)) = (&self.share, &mut self.rate) else { return };
+        let now = Instant::now();
+        let mut worst = Duration::ZERO;
+        for p in self.peers.values_mut().filter(|p| p.watching) {
+            let Some(conn) = p.links.last().map(|l| &l.conn).filter(|c| is_direct(c)) else { continue };
+            let Some(rtt) = conn.paths().iter().find(|x| x.is_selected()).map(|x| x.rtt()) else { continue };
+            let oldest = p.in_flight.lock().unwrap().values().next().map(|t| t.elapsed());
+            worst = worst.max(p.queue.delay(now, rtt, oldest));
+        }
+        // Nothing to learn about the connection while nobody is watching.
+        if ctl.watchers.load(Ordering::Relaxed) > 0 {
+            rate.update(now, worst);
+        }
+        ctl.kbps.store(rate.kbps, Ordering::Relaxed);
+        if ctl.pause.swap(rate.pause, Ordering::Relaxed) && !rate.pause {
+            ctl.wake();
+        }
+    }
+
     fn send_video(&mut self, f: Frame) {
         let Some((_, ctl)) = self.share.clone() else { return };
         let mut want_key = false;
@@ -743,7 +779,6 @@ impl Actor {
             if oldest.is_some_and(|t| t > LATE + rtt.unwrap_or_default() * 2) {
                 // Too slow: skip ahead to a fresh picture instead of falling behind.
                 p.need_key = true;
-                ctl.congested.store(true, Ordering::Relaxed);
             }
             if p.need_key {
                 if count > 0 && oldest.is_some_and(|t| t > LATE) {

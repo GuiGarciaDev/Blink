@@ -7,10 +7,12 @@ mod code_ui;
 mod gpu;
 mod home;
 mod keys;
+mod mixer;
 mod net;
 mod pattern;
 mod picker;
 mod profile;
+mod rate;
 mod room;
 mod share;
 mod skin;
@@ -86,6 +88,7 @@ fn start() -> Result<()> {
         sound: profile.sound(),
         all_sound: flag("--all-sound"),
         keys: profile.keys(),
+        volumes: profile.volumes().to_vec(),
         hotkeys: !flag("--no-hotkeys"),
         private: flag("--private"),
         auto_watch: flag("--auto-watch"),
@@ -121,6 +124,21 @@ fn start() -> Result<()> {
             }
         });
     }
+    if flag("--share-screen") {
+        let after = value("--share-after").and_then(|s| s.parse().ok()).unwrap_or(1.0);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs_f64(after));
+            let main = picker::monitors().into_iter().find(|m| {
+                let r = win::monitor_rect(*m);
+                (r.left, r.top) == (0, 0)
+            });
+            if let Some(m) = main {
+                post(UiMsg::Picked(share::Source::Monitor(m.0 as isize), true));
+            }
+        });
+    }
+    // Encodes as if someone were watching, to measure what sharing costs this PC alone.
+    share::PRETEND_WATCHED.store(flag("--pretend-watched"), std::sync::atomic::Ordering::Relaxed);
     if let Some(s) = value("--picker-after").and_then(|s| s.parse().ok()) {
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs_f64(s));

@@ -1,5 +1,5 @@
 //! The window that shows a friend's screen: GPU decode straight to the display.
-use crate::{audio::PlayCtl, gpu::*, log, share::{Frame, Signal, now_us}, win::*};
+use crate::{audio::PlayCtl, gpu::*, log, mixer, share::{Frame, Signal, now_us}, win::*};
 use anyhow::{Context, Result};
 use std::{
     cell::Cell,
@@ -154,7 +154,6 @@ fn client_size(hwnd: HWND) -> (u32, u32) {
 
 thread_local! {
     static OPEN: Cell<bool> = const { Cell::new(false) };
-    static VOLUME: Cell<(u32, bool)> = const { Cell::new((100, false)) };
     static WINDOWED: Cell<Option<RECT>> = const { Cell::new(None) };
 }
 
@@ -184,12 +183,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 let full = WINDOWED.with(|w| { let r = w.take(); w.set(r); r.is_some() });
                 if full { toggle_fullscreen(hwnd) } else { OPEN.set(false) }
             }
-            WM_KEYDOWN if wp.0 as u16 == VK_M.0 => {
-                let (v, muted) = VOLUME.get();
-                VOLUME.set((v, !muted));
-            }
-            WM_KEYDOWN if wp.0 as u16 == VK_UP.0 => VOLUME.set(((VOLUME.get().0 + 10).min(100), false)),
-            WM_KEYDOWN if wp.0 as u16 == VK_DOWN.0 => VOLUME.set((VOLUME.get().0.saturating_sub(10), false)),
+            WM_KEYDOWN if wp.0 as u16 == VK_M.0 => mixer::toggle_mute(),
+            WM_KEYDOWN if wp.0 as u16 == VK_UP.0 => mixer::nudge(10),
+            WM_KEYDOWN if wp.0 as u16 == VK_DOWN.0 => mixer::nudge(-10),
+            WM_MOUSEWHEEL => mixer::nudge(if (wp.0 >> 16) as i16 > 0 { 5 } else { -5 }),
+            WM_MOUSEMOVE => mixer::mouse_at((lp.0 & 0xffff) as i16 as i32, (lp.0 >> 16 & 0xffff) as i16 as i32),
+            // It would be left behind.
+            WM_MOVE | WM_SIZE => mixer::hide(),
             WM_ERASEBKGND => return LRESULT(1),
             _ => return DefWindowProcW(hwnd, msg, wp, lp),
         }
@@ -203,6 +203,8 @@ pub struct Options {
     pub stop: Arc<AtomicBool>,
     pub signal: Arc<Signal>,
     pub play: Arc<PlayCtl>,
+    /// Told whenever the user changes the volume.
+    pub on_volume: Box<dyn Fn(u32) + Send>,
     /// Shown without taking keyboard focus (used by automated tests).
     pub background: bool,
 }
@@ -233,12 +235,13 @@ pub fn run(o: Options, frames: Receiver<Frame>, need_key: impl Fn()) -> Result<(
             m.left + (mw - ww) / 2, m.top + (mh - wh) / 2, ww, wh, None, None, Some(inst.into()), None,
         )?;
         dark_title(hwnd);
+        mixer::create(hwnd, o.play.volume.load(Ordering::Relaxed))?;
         let mut screen = Screen::new(&gpu, hwnd)?;
         log!("viewer: window ready {:?} after watch", o.asked_at.elapsed());
 
         let (mut shown, mut broken, mut last) = (0u32, false, None);
         let mut stats = Stats::default();
-        let mut volume = VOLUME.get();
+        let mut volume = mixer::levels();
         while OPEN.get() && !o.stop.load(Ordering::Relaxed) {
             MsgWaitForMultipleObjectsEx(Some(&[o.signal.handle()]), 500, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             let mut msg = MSG::default();
@@ -246,12 +249,11 @@ pub fn run(o: Options, frames: Receiver<Frame>, need_key: impl Fn()) -> Result<(
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-            if VOLUME.get() != volume {
-                volume = VOLUME.get();
-                let level = if volume.1 { 0 } else { volume.0 };
-                o.play.volume.store(level, Ordering::Relaxed);
-                let note = if level == 0 { "muted".into() } else { format!("volume {level}%") };
-                let _ = SetWindowTextW(hwnd, &wide(&format!("{}  ({note})", o.title)));
+            let now = mixer::levels();
+            if now != volume {
+                volume = now;
+                o.play.volume.store(volume.1, Ordering::Relaxed);
+                (o.on_volume)(volume.0);
             }
             let mut newest = None;
             while let Ok(f) = frames.try_recv() {
@@ -294,6 +296,7 @@ pub fn run(o: Options, frames: Receiver<Frame>, need_key: impl Fn()) -> Result<(
         }
         stats.flush();
         let _ = DestroyWindow(hwnd);
+        mixer::close();
         Ok(())
     }
 }

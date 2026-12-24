@@ -12,7 +12,6 @@ use windows::{
 
 pub struct Gpu {
     pub device: ID3D11Device,
-    pub ctx: ID3D11DeviceContext,
     vdev: ID3D11VideoDevice,
     vctx: ID3D11VideoContext,
     pub manager: IMFDXGIDeviceManager,
@@ -67,7 +66,6 @@ impl Gpu {
                 vdev: device.cast()?,
                 vctx: ctx.cast()?,
                 device,
-                ctx,
                 manager,
                 luid: desc.AdapterLuid,
                 name: String::from_utf16_lossy(&desc.Description[..end]),

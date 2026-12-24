@@ -35,6 +35,8 @@ pub enum UiMsg {
     /// Whom to watch from now on, if anyone.
     Chosen(Option<EndpointId>),
     CloseChooser,
+    /// How loud a friend should be from now on.
+    Volume(EndpointId, u32),
     /// A button in the main window.
     Act(Act),
     ShareEnded(Option<String>),
@@ -245,6 +247,8 @@ pub struct Settings {
     pub all_sound: bool,
     /// Wanted shortcuts: share, watch.
     pub keys: [Hotkey; 2],
+    /// How loud each friend was last set.
+    pub volumes: Vec<(EndpointId, u32)>,
     pub hotkeys: bool,
     pub private: bool,
     pub auto_watch: bool,
@@ -355,7 +359,7 @@ impl App {
         ));
         let play = Arc::new(PlayCtl {
             stop: AtomicBool::new(false),
-            volume: AtomicU32::new(100),
+            volume: AtomicU32::new(self.set.volumes.iter().find(|v| v.0 == id).map_or(100, |v| v.1)),
             silent: self.set.background,
         });
         let p = play.clone();
@@ -373,6 +377,7 @@ impl App {
             stop: stop.clone(),
             signal: signal.clone(),
             play: play.clone(),
+            on_volume: Box::new(move |v| post(UiMsg::Volume(id, v))),
             background: self.set.background,
         };
         let net = self.net.clone();
@@ -391,6 +396,7 @@ impl App {
             w.play.stop.store(true, Ordering::Relaxed);
             *self.net.sink.lock().unwrap() = None;
             self.net.send(Cmd::Unwatch(w.id));
+            self.net.send(Cmd::SaveVolumes(self.set.volumes.clone()));
         }
     }
 
@@ -695,6 +701,10 @@ impl App {
                     Some((_, Some(f))) => self.say(&format!("{} just stopped sharing", f.name)),
                     Some((_, None)) => {}
                 }
+            }
+            UiMsg::Volume(id, v) => {
+                self.set.volumes.retain(|x| x.0 != id);
+                self.set.volumes.push((id, v));
             }
             UiMsg::NewKey(k) => self.new_key(k),
             UiMsg::Menu(M_SETTINGS) => {

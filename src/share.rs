@@ -1,8 +1,9 @@
 //! Captures a screen or window and encodes it on the graphics card.
-use crate::{gpu::*, log};
+use crate::{gpu::*, log, rate::START_KBPS};
 use anyhow::{Context, Result, bail};
 use bytes::{Bytes, BytesMut};
 use std::{
+    cell::Cell,
     collections::VecDeque,
     sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering}, mpsc::Receiver},
     time::{Duration, Instant, SystemTime},
@@ -64,7 +65,10 @@ pub struct ShareCtl {
     pub stop: AtomicBool,
     pub watchers: AtomicU32,
     pub force_key: AtomicBool,
-    pub congested: AtomicBool,
+    /// The bitrate the connection can take right now.
+    pub kbps: AtomicU32,
+    /// Hold new pictures back until earlier ones have left.
+    pub pause: AtomicBool,
     signal: Signal,
 }
 impl ShareCtl {
@@ -73,7 +77,8 @@ impl ShareCtl {
             stop: AtomicBool::new(false),
             watchers: AtomicU32::new(0),
             force_key: AtomicBool::new(false),
-            congested: AtomicBool::new(false),
+            kbps: AtomicU32::new(START_KBPS),
+            pause: AtomicBool::new(false),
             signal: Signal::new(),
         })
     }
@@ -95,6 +100,9 @@ pub fn now_us() -> u64 {
 
 /// Frame numbers keep rising across shares, so a viewer never mixes up two of them.
 static SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Test hook: encode even with nobody watching.
+pub static PRETEND_WATCHED: AtomicBool = AtomicBool::new(false);
 
 struct Encoder {
     mft: IMFTransform,
@@ -373,7 +381,7 @@ pub fn run(
     (max_kbps, fps, max_h): (u32, u32, u32),
     mut on_frame: impl FnMut(Frame),
 ) -> Result<()> {
-    let mut kbps = max_kbps * 2 / 3;
+    let mut kbps = START_KBPS.min(max_kbps);
     let mut warm = guess
         .and_then(|s| output_size(&capture_item(s).ok()?, max_h).ok())
         .and_then(|(_, out)| Some((out, open_encoder(out, fps, kbps).ok()?)));
@@ -397,7 +405,8 @@ pub fn run(
     let dxgi: IDXGIDevice = gpu.device.cast()?;
     let dev: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast()?;
     let format = DirectXPixelFormat::B8G8R8A8UIntNormalized;
-    let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&dev, format, 2, size)?;
+    // One is kept for encoding, so capture still has two to work with.
+    let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&dev, format, 3, size)?;
     let frame_signal = Arc::new(Signal::new());
     let fs = frame_signal.clone();
     pool.FrameArrived(&TypedEventHandler::new(move |_, _| {
@@ -414,21 +423,25 @@ pub fn run(
     session.StartCapture()?;
 
     let interval = Duration::from_secs(1) / fps;
-    let mut latest: Option<ID3D11Texture2D> = None;
+    // The newest picture, still in Windows' own buffer. Copying every one would slow down the game.
+    let mut latest: Option<(Direct3D11CaptureFrame, ID3D11Texture2D)> = None;
     let mut content = (0, 0);
     let (mut captured, mut dirty, mut key) = (0, false, true);
     let mut due = Instant::now();
-    let mut rate_check = Instant::now();
     let mut first = true;
     // Windows' normal timer is too coarse to hit 60 even frames per second.
     let _timer = FineTimer::new();
     let (mut sent, mut sent_bytes, mut report) = (0u32, 0usize, Instant::now());
+    let (arrived, target) = (Cell::new(0u32), Cell::new(kbps));
     let mut count = |f: Frame| {
         sent += 1;
         sent_bytes += f.data.len();
         if report.elapsed() > Duration::from_secs(5) {
             let s = report.elapsed().as_secs_f64();
-            log!("share: {:.1} fps, {:.1} Mbps", sent as f64 / s, sent_bytes as f64 * 8.0 / 1e6 / s);
+            log!(
+                "share: {:.1} fps, {:.1} Mbps (limit {:.1}, {:.0} pictures/s from Windows)",
+                sent as f64 / s, sent_bytes as f64 * 8.0 / 1e6 / s, target.get() as f64 / 1000.0, arrived.take() as f64 / s,
+            );
             (sent, sent_bytes, report) = (0, 0, Instant::now());
         }
         on_frame(f);
@@ -436,8 +449,9 @@ pub fn run(
     let handles = [ctl.signal.handle(), frame_signal.handle(), enc_signal.handle()];
 
     while !ctl.stop.load(Ordering::Relaxed) {
-        let watched = ctl.watchers.load(Ordering::Relaxed) > 0;
-        let wait = if dirty && watched && enc.can_take > 0 {
+        let watched = ctl.watchers.load(Ordering::Relaxed) > 0 || PRETEND_WATCHED.load(Ordering::Relaxed);
+        let paused = ctl.pause.load(Ordering::Relaxed);
+        let wait = if dirty && watched && !paused && enc.can_take > 0 {
             due.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000) as u32
         } else {
             500
@@ -446,6 +460,7 @@ pub fn run(
 
         let mut newest = None;
         while let Ok(f) = pool.TryGetNextFrame() {
+            arrived.set(arrived.get() + 1);
             newest = Some(f);
         }
         if let Some(f) = newest {
@@ -454,25 +469,16 @@ pub fn run(
             let mut d = D3D11_TEXTURE2D_DESC::default();
             unsafe { tex.GetDesc(&mut d) };
             let now_size = f.ContentSize()?;
-            let same = latest.as_ref().is_some_and(|l| {
-                let mut e = D3D11_TEXTURE2D_DESC::default();
-                unsafe { l.GetDesc(&mut e) };
-                (e.Width, e.Height) == (d.Width, d.Height)
-            });
-            if !same {
-                latest = Some(gpu.texture(d.Width, d.Height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_RENDER_TARGET)?);
-            }
-            unsafe { gpu.ctx.CopyResource(latest.as_ref().unwrap(), &tex) };
             content = (
                 (now_size.Width.max(1) as u32).min(d.Width),
                 (now_size.Height.max(1) as u32).min(d.Height),
             );
             captured = now_us();
             dirty = true;
-            drop(f);
+            latest = Some((f, tex));
             if now_size != size && now_size.Width > 0 && now_size.Height > 0 {
                 size = SizeInt32 { Width: now_size.Width, Height: now_size.Height };
-                pool.Recreate(&dev, format, 2, size)?;
+                pool.Recreate(&dev, format, 3, size)?;
             }
             if first {
                 first = false;
@@ -485,21 +491,15 @@ pub fn run(
             key = true;
             dirty |= latest.is_some();
         }
-        if rate_check.elapsed() > Duration::from_secs(1) {
-            rate_check = Instant::now();
-            let new = if ctl.congested.swap(false, Ordering::Relaxed) {
-                (kbps * 7 / 10).max(1500)
-            } else {
-                (kbps * 27 / 25).min(max_kbps)
-            };
-            if new != kbps {
-                kbps = new;
-                enc.set_kbps(kbps);
-            }
+        let new = ctl.kbps.load(Ordering::Relaxed).min(max_kbps);
+        if new != kbps {
+            kbps = new;
+            target.set(kbps);
+            enc.set_kbps(kbps);
         }
         let now = Instant::now();
         // Someone who just started watching shouldn't wait for the next tick.
-        if let Some(tex) = latest.as_ref().filter(|_| dirty && watched && enc.can_take > 0 && (key || now + EARLY >= due)) {
+        if let Some((_, tex)) = latest.as_ref().filter(|_| dirty && watched && !paused && enc.can_take > 0 && (key || now + EARLY >= due)) {
             enc.encode(&gpu, tex, content, key, captured)?;
             (dirty, key) = (false, false);
             due = (due + interval).max(now);

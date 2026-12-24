@@ -7,7 +7,7 @@ your PC to theirs, encrypted.
 |---|---|
 | `Ctrl+F9` | Open the menu, then press a number (or Enter for the window you're using). `S` turns sound on or off. Press `Ctrl+F9` again to stop. |
 | `Ctrl+F10` | Watch the friend who is live. If several are, choose with a number (or Enter for whoever started last). Press again to switch or close. |
-| `Up` / `Down` / `M` | Volume and mute while watching |
+| Mouse, wheel, `Up` / `Down`, `M` | Volume bar while watching: 0 to 200%, or mute. Remembered for each friend |
 | `F11` or double-click | Full screen while watching |
 
 If another app already uses a shortcut, Blink adds `Shift` or `Alt` to it. The window and tray menu show the one in use. To pick your own, open **Settings** in the window.

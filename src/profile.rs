@@ -1,7 +1,7 @@
 //! What the app remembers between runs: identity, room, pending invites, settings.
 use anyhow::{Context, Result};
 use crate::{keys::{self, Hotkey}, room::Room};
-use iroh::SecretKey;
+use iroh::{EndpointId, SecretKey};
 use serde::{Deserialize, Serialize};
 use std::{fs, path::PathBuf, time::SystemTime};
 
@@ -36,6 +36,9 @@ struct Data {
     /// Shortcuts: share, watch.
     #[serde(default = "keys::defaults")]
     keys: [Hotkey; 2],
+    /// How loud each friend was last set, in percent.
+    #[serde(default)]
+    volumes: Vec<(EndpointId, u32)>,
 }
 
 pub struct Profile {
@@ -94,6 +97,7 @@ impl Profile {
                 sound: true,
                 invites: vec![],
                 keys: keys::DEFAULTS,
+                volumes: vec![],
             }
         };
         let p = Self { _lock: lock, path, data };
@@ -144,6 +148,13 @@ impl Profile {
     pub fn set_keys(&mut self, keys: [Hotkey; 2]) -> Result<()> {
         self.data.keys = keys;
         self.save()
+    }
+    pub fn volumes(&self) -> &[(EndpointId, u32)] {
+        &self.data.volumes
+    }
+    pub fn set_volumes(&mut self, v: Vec<(EndpointId, u32)>) {
+        self.data.volumes = v;
+        let _ = self.save();
     }
     pub fn drop_invites(&mut self) {
         self.data.invites.clear();
