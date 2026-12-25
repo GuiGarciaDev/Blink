@@ -3,10 +3,10 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::{Dwm::*, Gdi::*},
-        System::{DataExchange::*, Memory::*, Ole::CF_UNICODETEXT},
+        System::{DataExchange::*, LibraryLoader::GetModuleHandleW, Memory::*, Ole::CF_UNICODETEXT},
         UI::WindowsAndMessaging::*,
     },
-    core::{HSTRING, w},
+    core::{HSTRING, PCWSTR, w},
 };
 
 #[macro_export]
@@ -59,7 +59,7 @@ pub fn dark_title(hwnd: HWND) {
     let on: i32 = 1;
     let _ = unsafe { DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &on as *const _ as _, 4) };
     // Same colour as the window below it. Windows 10 ignores this.
-    let back = rgb(24, 25, 31);
+    let back = crate::skin::gdi(crate::skin::BACK);
     let _ = unsafe { DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &back as *const _ as _, 4) };
 }
 
@@ -137,28 +137,26 @@ pub fn set_clipboard(hwnd: HWND, s: &str) -> windows::core::Result<()> {
     }
 }
 
-pub fn dot_icon() -> HICON {
-    let (mut and, mut xor) = (vec![0u8; 32 * 4], vec![0u8; 32 * 32 * 4]);
-    for y in 0..32i32 {
-        for x in 0..32i32 {
-            let d = (((x * 2 - 31).pow(2) + (y * 2 - 31).pow(2)) as f32).sqrt() / 2.0;
-            let i = (y * 32 + x) as usize;
-            let c: [u8; 4] = if d < 6.0 { [255, 255, 255, 255] } else if d < 15.0 { [255, 130, 88, 255] } else { [0; 4] };
-            xor[i * 4..i * 4 + 4].copy_from_slice(&c);
-            if d >= 15.0 {
-                and[i / 8] |= 0x80 >> (i % 8);
-            }
-        }
+/// Blink's icon from inside the exe, in the drawing made for this size.
+pub fn icon(px: i32) -> HICON {
+    unsafe {
+        let exe = GetModuleHandleW(None).map(|m| m.into()).ok();
+        let h = LoadImageW(exe, PCWSTR(1 as _), IMAGE_ICON, px, px, LR_DEFAULTCOLOR);
+        h.map(|h| HICON(h.0)).unwrap_or_default()
     }
-    unsafe { CreateIcon(None, 32, 32, 1, 32, and.as_ptr(), xor.as_ptr()) }.unwrap_or_default()
+}
+
+/// How big icons near the clock and in title bars are.
+pub fn small_icon() -> i32 {
+    unsafe { GetSystemMetrics(SM_CXSMICON) }
 }
 
 /// Blink's icon in the title bar and taskbar.
 pub fn set_icon(hwnd: HWND) {
-    // Made once: every window of the app can share it.
-    static ICON: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
-    let icon = *ICON.get_or_init(|| dot_icon().0 as isize);
-    for size in [ICON_SMALL, ICON_BIG] {
-        unsafe { SendMessageW(hwnd, WM_SETICON, Some(WPARAM(size as usize)), Some(LPARAM(icon))) };
+    // Made once: every window of the app can share them.
+    static ICONS: std::sync::OnceLock<[isize; 2]> = std::sync::OnceLock::new();
+    let icons = ICONS.get_or_init(|| [small_icon(), unsafe { GetSystemMetrics(SM_CXICON) }].map(|px| icon(px).0 as isize));
+    for (size, icon) in [ICON_SMALL, ICON_BIG].into_iter().zip(icons) {
+        unsafe { SendMessageW(hwnd, WM_SETICON, Some(WPARAM(size as usize)), Some(LPARAM(*icon))) };
     }
 }

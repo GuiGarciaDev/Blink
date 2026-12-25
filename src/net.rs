@@ -55,6 +55,7 @@ pub enum Cmd {
     Remove(EndpointId),
     SaveKeys([Hotkey; 2]),
     SaveSmooth(bool),
+    SaveOffered,
     SaveVolumes(Vec<(EndpointId, u32)>),
     Internal(Internal),
 }
@@ -391,6 +392,7 @@ impl Actor {
                     self.room_changed(Duration::ZERO);
                 }
                 Cmd::SaveSmooth(on) => self.profile.set_smooth(on),
+                Cmd::SaveOffered => self.profile.set_offered(),
                 Cmd::SaveVolumes(v) => self.profile.set_volumes(v),
                 Cmd::SaveKeys(k) => {
                     if let Err(e) = self.profile.set_keys(k) {

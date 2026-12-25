@@ -12,17 +12,31 @@ use windows::{
     },
     core::{Result, w},
 };
+use windows_numerics::Vector2;
 
 pub type Color = u32;
-pub const BACK: Color = 0x18191F;
-pub const CARD: Color = 0x22242D;
-pub const INPUT: Color = 0x262832;
-pub const LINE: Color = 0x3A3D4B;
-pub const TEXT: Color = 0xF0F0F5;
-pub const MUTED: Color = 0x9698A5;
-pub const ACCENT: Color = 0x5882FF;
-pub const RED: Color = 0xF04646;
-pub const GREEN: Color = 0x5ACD8C;
+/// The "Graphite" palette: greys only, so red always means live. Every window takes its colours from here.
+pub const BACK: Color = 0x161718;
+pub const CARD: Color = 0x212224;
+pub const INPUT: Color = 0x26282A;
+pub const LINE: Color = 0x3B3D40;
+/// Thin lines between rows.
+pub const RULE: Color = 0x2A2B2E;
+pub const TEXT: Color = 0xF4F4F5;
+pub const MUTED: Color = 0x999BA0;
+/// Less important than muted.
+pub const FAINT: Color = 0x7F8186;
+/// The main buttons and whatever is selected.
+pub const ACCENT: Color = 0xECEDEF;
+/// Text and drawings on top of the accent.
+pub const INK: Color = 0x161718;
+/// Ordinary buttons.
+pub const PLAIN: Color = 0x313336;
+/// A soft background for a selected row or a friend's initial.
+pub const TINT: Color = 0x3F4247;
+pub const RED: Color = 0xF5484C;
+pub const DANGER: Color = 0xC83C46;
+pub const GREEN: Color = 0x62CE8E;
 pub const RADIUS: f32 = 5.0;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -56,6 +70,11 @@ impl Area {
 fn color(c: Color) -> D2D1_COLOR_F {
     let f = |s: u32| (c >> s & 255) as f32 / 255.0;
     D2D1_COLOR_F { r: f(16), g: f(8), b: f(0), a: 1.0 }
+}
+
+/// The same colour for the older Windows drawing functions.
+pub fn gdi(c: Color) -> COLORREF {
+    COLORREF((c & 255) << 16 | c & 0xFF00 | c >> 16)
 }
 
 fn lighter(c: Color, by: i32) -> Color {
@@ -132,6 +151,43 @@ impl Pen {
         unsafe { self.rt.DrawRoundedRectangle(&r, &b, 1.0, None) };
     }
 
+    /// Blink's icon, a screen that is broadcasting. Laid out on a 24 by 24 grid like the small sizes in `blink.ico`.
+    pub fn logo(&self, a: Area, c: Color, ink: Color) {
+        let k = a.w / 24.0;
+        let part = |x: f32, y: f32, w: f32, h: f32| area(a.x + x * k, a.y + y * k, w * k, h * k);
+        self.fill(a, 3.0 * k, c);
+        self.fill(part(3.0, 3.0, 18.0, 13.0), 0.0, ink);
+        self.fill(part(5.0, 5.0, 14.0, 9.0), 0.0, c);
+        self.fill(part(10.0, 16.0, 4.0, 2.0), 0.0, ink);
+        self.fill(part(6.0, 18.0, 12.0, 2.0), 0.0, ink);
+        self.fill(part(10.2, 7.7, 3.6, 3.6), 1.8 * k, ink);
+        // The waves: 48 degrees up and down from the middle, on both sides.
+        let r = 4.86;
+        let (dx, dy) = (r * 0.669, r * 0.743);
+        let at = |x: f32, y: f32| Vector2 { x: a.x + x * k, y: a.y + y * k };
+        for side in [1.0, -1.0] {
+            let wave = || -> Result<()> {
+                unsafe {
+                    let g = self.rt.GetFactory()?.CreatePathGeometry()?;
+                    let s = g.Open()?;
+                    s.BeginFigure(at(12.0 + side * dx, 9.5 - side * dy), D2D1_FIGURE_BEGIN_HOLLOW);
+                    s.AddArc(&D2D1_ARC_SEGMENT {
+                        point: at(12.0 + side * dx, 9.5 + side * dy),
+                        size: D2D_SIZE_F { width: r * k, height: r * k },
+                        rotationAngle: 0.0,
+                        sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                        arcSize: D2D1_ARC_SIZE_SMALL,
+                    });
+                    s.EndFigure(D2D1_FIGURE_END_OPEN);
+                    s.Close()?;
+                    self.rt.DrawGeometry(&g, &self.rt.CreateSolidColorBrush(&color(ink), None)?, 1.8 * k, None);
+                }
+                Ok(())
+            };
+            let _ = wave();
+        }
+    }
+
     /// One line, vertically centred, shortened with dots if it doesn't fit.
     pub fn text(&self, s: &str, a: Area, size: f32, bold: bool, c: Color, align: DWRITE_TEXT_ALIGNMENT) {
         self.write(s, a, size, bold, c, align, false);
@@ -205,9 +261,9 @@ pub fn button(dc: HDC, r: RECT, scale: f32, behind: Color, label: &str, look: Lo
     draw(dc, r, scale, behind, |p| {
         let a = area(0.0, 0.0, (r.right - r.left) as f32 / scale, (r.bottom - r.top) as f32 / scale);
         let base = match look {
-            Look::Main if !t.off => 0x466EEB,
-            Look::Danger if !t.off => 0xC83C46,
-            _ => 0x323541,
+            Look::Main if !t.off => ACCENT,
+            Look::Danger if !t.off => DANGER,
+            _ => PLAIN,
         };
         let c = match (t.off, t.pressed, t.hover) {
             (true, ..) => base,
@@ -216,11 +272,14 @@ pub fn button(dc: HDC, r: RECT, scale: f32, behind: Color, label: &str, look: Lo
             _ => base,
         };
         p.fill(a, RADIUS, c);
-        if t.focus {
-            p.outline(a, RADIUS, 0xE6EBFF);
+        if t.focus && base == ACCENT {
+            // Inside, because a light ring around a light button can't be seen.
+            p.outline(a.shrink(2.0), RADIUS - 2.0, INK);
+        } else if t.focus {
+            p.outline(a, RADIUS, TEXT);
         } else if look == Look::Plain {
             p.outline(a, RADIUS, lighter(c, 14));
         }
-        p.centre(label, a, 12.5, true, if t.off { 0x7E808D } else { 0xF5F5FA });
+        p.centre(label, a, 12.5, true, if t.off { FAINT } else if base == ACCENT { INK } else { TEXT });
     });
 }

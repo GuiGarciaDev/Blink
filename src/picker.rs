@@ -1,5 +1,5 @@
 //! The "what do you want to share?" menu, driven by single key presses.
-use crate::{share::Source, skin, ui::{UiMsg, post}, win::*};
+use crate::{share::Source, skin::{self, gdi}, ui::{UiMsg, post}, win::*};
 use std::cell::RefCell;
 use windows::{
     Win32::{
@@ -240,11 +240,11 @@ fn paint(hwnd: HWND) {
         VIEW.with_borrow(|v| {
             let Some(v) = v else { return };
             let (w, h) = v.size();
-            fill(dc, RECT { left: 0, top: 0, right: w, bottom: h }, rgb(24, 25, 31));
+            fill(dc, RECT { left: 0, top: 0, right: w, bottom: h }, gdi(skin::BACK));
             let head = RECT { left: v.px(GAP), top: 0, right: w - v.px(GAP), bottom: v.px(TOP) };
-            text(dc, "Press a number to share", head, v.big, rgb(240, 240, 245), DT_LEFT | DT_VCENTER);
+            text(dc, "Press a number to share", head, v.big, gdi(skin::TEXT), DT_LEFT | DT_VCENTER);
             let hint = if v.sound { "sound on  ·  S to turn off  ·  Esc to cancel" } else { "SOUND OFF  ·  S to turn on  ·  Esc to cancel" };
-            text(dc, hint, head, v.small, rgb(150, 152, 165), DT_RIGHT | DT_VCENTER);
+            text(dc, hint, head, v.small, gdi(skin::MUTED), DT_RIGHT | DT_VCENTER);
             for (i, it) in v.items.iter().enumerate() {
                 let r = v.tile(i);
                 if i == v.selected {
@@ -255,7 +255,7 @@ fn paint(hwnd: HWND) {
                         p.fill(skin::area(0.0, 0.0, w, h), skin::RADIUS, skin::ACCENT);
                     });
                 }
-                fill(dc, r, rgb(12, 12, 16));
+                fill(dc, r, gdi(0x0B0B0C));
                 if let Some(bmp) = it.snapshot {
                     let mem = CreateCompatibleDC(Some(dc));
                     let old = SelectObject(mem, bmp.into());
@@ -264,10 +264,10 @@ fn paint(hwnd: HWND) {
                     let _ = DeleteDC(mem);
                 }
                 let mut l = RECT { left: r.left, top: r.bottom, right: r.right, bottom: r.bottom + v.px(LABEL) };
-                text(dc, &(i + 1).to_string(), l, v.big, rgb(88, 130, 255), DT_LEFT | DT_VCENTER);
+                text(dc, &(i + 1).to_string(), l, v.big, gdi(skin::ACCENT), DT_LEFT | DT_VCENTER);
                 l.left += v.px(20);
                 let name = if it.note.is_empty() { it.title.clone() } else { format!("{}  ({})", it.title, it.note) };
-                text(dc, &name, l, v.small, rgb(225, 226, 232), DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+                text(dc, &name, l, v.small, gdi(skin::TEXT), DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
             }
         });
         let _ = EndPaint(hwnd, &ps);

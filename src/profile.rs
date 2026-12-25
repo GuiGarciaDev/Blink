@@ -46,6 +46,9 @@ struct Data {
     /// Frame rate before picture quality.
     #[serde(default)]
     smooth: bool,
+    /// Already offered a desktop icon and the like.
+    #[serde(default)]
+    offered: bool,
     /// How loud each friend was last set, in percent.
     #[serde(default)]
     volumes: Vec<(EndpointId, u32)>,
@@ -81,7 +84,7 @@ fn lock(path: &std::path::Path) -> Result<fs::File> {
         match fs::OpenOptions::new().create(true).write(true).truncate(false).share_mode(0).open(path) {
             Ok(f) => return Ok(f),
             Err(_) if tries < 15 => tries += 1,
-            Err(e) => return Err(e).context("Blink is already open. Look for the blue dot near the clock"),
+            Err(e) => return Err(e).context("Blink is already open. Look for its icon near the clock"),
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
@@ -108,6 +111,7 @@ impl Profile {
                 invites: vec![],
                 keys: keys::DEFAULTS,
                 smooth: false,
+                offered: false,
                 volumes: vec![],
             }
         };
@@ -146,6 +150,13 @@ impl Profile {
     }
     pub fn set_smooth(&mut self, on: bool) {
         self.data.smooth = on;
+        let _ = self.save();
+    }
+    pub fn offered(&self) -> bool {
+        self.data.offered
+    }
+    pub fn set_offered(&mut self) {
+        self.data.offered = true;
         let _ = self.save();
     }
     pub fn port(&self) -> u16 {

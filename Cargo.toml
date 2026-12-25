@@ -1,6 +1,6 @@
 [package]
 name = "blink"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
 license = "MIT"
 
@@ -12,10 +12,14 @@ iroh = "1.7"
 noq-proto = "1.7"
 opusic-c = "1.6"
 windows-core = "0.101"
+windows-numerics = "0.101"
 rand = "0.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util"] }
+
+[build-dependencies]
+winresource = "0.1"
 
 [dependencies.windows]
 version = "0.101"
@@ -40,6 +44,7 @@ features = [
   "Win32_Media_Audio",
   "Win32_Media_MediaFoundation",
   "Win32_Security",
+  "Win32_Storage_FileSystem",
   "Win32_System_Com",
   "Win32_System_Com_StructuredStorage",
   "Win32_System_DataExchange",
@@ -48,6 +53,7 @@ features = [
   "Win32_System_Memory",
   "Win32_System_Ole",
   "Win32_System_Performance",
+  "Win32_System_Registry",
   "Win32_System_Threading",
   "Win32_System_Variant",
   "Win32_System_WinRT",

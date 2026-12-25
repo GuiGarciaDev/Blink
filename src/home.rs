@@ -1,6 +1,6 @@
 //! Blink's main window: share, watch, and see who is in the room.
 //! Closing it only hides it; Blink keeps running in the tray.
-use crate::{keys::{self, Hotkey, Which}, room::MAX_PEOPLE, skin::{self, *}, ui::{UiMsg, post}, win::*};
+use crate::{easy::{self, Way}, keys::{self, Hotkey, Which}, room::MAX_PEOPLE, skin::{self, *}, ui::{UiMsg, post}, win::*};
 use iroh::EndpointId;
 use std::cell::RefCell;
 use windows::{
@@ -35,6 +35,9 @@ pub enum Act {
     ResetKeys,
     /// Frame rate before picture quality, or the other way around.
     Smooth(bool),
+    /// Open the page about a desktop icon and the like.
+    Easy,
+    Turn(Way, bool),
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -61,6 +64,16 @@ pub struct Settings {
     pub sharing: bool,
 }
 
+/// The page about opening Blink: desktop icon, Windows search, starting with Windows.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Easy {
+    /// In the order of `easy::ALL`.
+    pub on: [bool; 3],
+    /// Shown by itself the first time Blink is opened.
+    pub first: bool,
+    pub problem: Option<String>,
+}
+
 /// Everything the window shows.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Model {
@@ -75,6 +88,8 @@ pub struct Model {
     pub watch_key: Option<String>,
     /// Shown instead of the room while open.
     pub settings: Option<Settings>,
+    /// Shown instead of anything else while open.
+    pub easy: Option<Easy>,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -113,6 +128,8 @@ const ROW_H: f32 = 48.0;
 const FOOT_Y: f32 = 380.0;
 /// First row of the settings page.
 const SET_Y: f32 = 88.0;
+/// First row of the page about opening Blink.
+const EASY_Y: f32 = 128.0;
 /// The video part of the settings page.
 const VIDEO_Y: f32 = 262.0;
 const BUTTON_H: f32 = 26.0;
@@ -120,6 +137,9 @@ const GAP: f32 = 6.0;
 const FIRST_ID: usize = 100;
 const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_CLIPCHILDREN.0);
 pub const CLASS: windows::core::PCWSTR = w!("BlinkHome");
+
+/// Opens the page about opening Blink.
+const EASY: &str = "Icons and startup";
 
 fn width(label: &str) -> f32 {
     (label.chars().count() as f32 * 7.0 + 22.0).max(52.0)
@@ -141,6 +161,18 @@ fn buttons(m: &Model) -> Vec<Button> {
             x -= GAP;
         }
     };
+    if let Some(e) = &m.easy {
+        for (i, way) in easy::ALL.into_iter().enumerate() {
+            let (label, look) = if e.on[i] { ("On", Look::Main) } else { ("Off", Look::Plain) };
+            line(EASY_Y + i as f32 * ROW_H + (ROW_H - BUTTON_H) / 2.0, W - PAD, BACK, &[(label, Act::Turn(way, !e.on[i]), look)]);
+        }
+        if e.first {
+            line(FOOT_Y, W - PAD, BACK, &[("Continue", Act::Back, Look::Main)]);
+        } else {
+            line(FOOT_Y, PAD + width("Back"), BACK, &[("Back", Act::Back, Look::Plain)]);
+        }
+        return out;
+    }
     if let Some(s) = &m.settings {
         for (i, which) in [Which::Share, Which::Watch].into_iter().enumerate() {
             let (label, look) = if s.changing == Some(which) { ("Press the keys…", Look::Main) } else { (s.keys[i].as_str(), Look::Plain) };
@@ -150,6 +182,7 @@ fn buttons(m: &Model) -> Vec<Button> {
         let y = VIDEO_Y + 26.0 + (ROW_H - BUTTON_H) / 2.0;
         line(y, W - PAD, BACK, &[("Smooth", Act::Smooth(true), look(s.smooth)), ("Sharp", Act::Smooth(false), look(!s.smooth))]);
         line(FOOT_Y, PAD + width("Back"), BACK, &[("Back", Act::Back, Look::Plain)]);
+        line(FOOT_Y, PAD + width("Back") + GAP + width(EASY), BACK, &[(EASY, Act::Easy, Look::Plain)]);
         if !s.defaults {
             line(SET_Y + 2.0 * ROW_H + 10.0, W - PAD, BACK, &[("Reset", Act::ResetKeys, Look::Plain)]);
         }
@@ -194,8 +227,8 @@ fn paint(p: &Pen, m: &Model, buttons: &[Button]) {
         let on_line = buttons.iter().filter(|b| b.at.y >= a.y && b.at.y < a.y + a.h);
         on_line.map(|b| b.at.x).fold(a.x + a.w, f32::min) - 10.0
     };
-    p.fill(area(PAD, 24.0, 12.0, 12.0), 6.0, if m.live.is_some() { RED } else { ACCENT });
-    p.left("BLINK", area(PAD + 21.0, 12.0, 120.0, 36.0), 22.0, true, TEXT);
+    p.logo(area(PAD, 18.0, 24.0, 24.0), if m.live.is_some() { RED } else { ACCENT }, if m.live.is_some() { TEXT } else { INK });
+    p.left("BLINK", area(PAD + 33.0, 12.0, 120.0, 36.0), 22.0, true, TEXT);
     let online = m.people.iter().filter(|p| p.online).count();
     let status = match online {
         0 => "no friends online".to_string(),
@@ -204,18 +237,48 @@ fn paint(p: &Pen, m: &Model, buttons: &[Button]) {
     };
     p.right(&status, area(W - PAD - 200.0, 12.0, 200.0, 36.0), 12.5, false, if online > 0 { GREEN } else { MUTED });
 
+    if let Some(e) = &m.easy {
+        let (head, sub) = if e.first {
+            ("Welcome to Blink", "Want an easier way to open it? Turn on what you like.")
+        } else {
+            ("Icons and startup", "Choose how you want to open Blink.")
+        };
+        p.left(head, area(PAD, 62.0, W - 2.0 * PAD, 24.0), 17.0, true, TEXT);
+        p.left(sub, area(PAD, 88.0, W - 2.0 * PAD, 20.0), 12.5, false, MUTED);
+        let rows = [
+            ("Desktop icon", "Open Blink from your desktop"),
+            ("Windows search", "Find it in Start and the search bar"),
+            ("Start with Windows", "Waits near the clock, ready for your shortcuts"),
+        ];
+        for (i, (head, sub)) in rows.into_iter().enumerate() {
+            let r = area(PAD, EASY_Y + i as f32 * ROW_H, W - 2.0 * PAD, ROW_H);
+            p.fill(area(r.x, r.y, r.w, 1.0), 0.0, RULE);
+            let w = until(r) - r.x;
+            p.left(head, area(r.x, r.y + 6.0, w, 19.0), 14.0, true, TEXT);
+            p.left(sub, area(r.x, r.y + 24.0, w, 17.0), 12.0, false, MUTED);
+        }
+        let y = EASY_Y + 3.0 * ROW_H;
+        p.fill(area(PAD, y, W - 2.0 * PAD, 1.0), 0.0, RULE);
+        let (note, c) = match &e.problem {
+            Some(t) => (t.as_str(), RED),
+            None if e.first => ("You can change these later in Settings.", MUTED),
+            None => ("If you move Blink.exe, open it once from its new place and these will follow.", MUTED),
+        };
+        p.lines(note, area(PAD, y + 14.0, W - 2.0 * PAD, 40.0), 12.5, c);
+        return;
+    }
     if let Some(s) = &m.settings {
         p.left("SHORTCUTS", area(PAD, 60.0, 200.0, 22.0), 12.5, true, MUTED);
         let rows = [("Share your screen", "Opens the menu. Press again to stop"), ("Watch a friend", "Lets you choose if several are live")];
         for (i, (head, sub)) in rows.into_iter().enumerate() {
             let r = area(PAD, SET_Y + i as f32 * ROW_H, W - 2.0 * PAD, ROW_H);
-            p.fill(area(r.x, r.y, r.w, 1.0), 0.0, 0x2A2C36);
+            p.fill(area(r.x, r.y, r.w, 1.0), 0.0, RULE);
             let w = until(r) - r.x;
             p.left(head, area(r.x, r.y + 6.0, w, 19.0), 14.0, true, TEXT);
             p.left(sub, area(r.x, r.y + 24.0, w, 17.0), 12.0, false, MUTED);
         }
         let y = SET_Y + 2.0 * ROW_H;
-        p.fill(area(PAD, y, W - 2.0 * PAD, 1.0), 0.0, 0x2A2C36);
+        p.fill(area(PAD, y, W - 2.0 * PAD, 1.0), 0.0, RULE);
         let (note, c) = match (&s.note, s.changing) {
             (Some((n, bad)), _) => (n.as_str(), if *bad { RED } else { GREEN }),
             (None, Some(_)) => ("Press the new shortcut, or Esc to cancel. If nothing happens, another app is already using it.", TEXT),
@@ -224,14 +287,14 @@ fn paint(p: &Pen, m: &Model, buttons: &[Button]) {
         p.lines(note, area(PAD, y + 14.0, W - 2.0 * PAD - 80.0, 60.0), 12.5, c);
         p.left("VIDEO", area(PAD, VIDEO_Y, 200.0, 22.0), 12.5, true, MUTED);
         let r = area(PAD, VIDEO_Y + 26.0, W - 2.0 * PAD, ROW_H);
-        p.fill(area(r.x, r.y, r.w, 1.0), 0.0, 0x2A2C36);
+        p.fill(area(r.x, r.y, r.w, 1.0), 0.0, RULE);
         let w = until(r) - r.x;
         let (head, sub) = if s.smooth { ("Frame rate first", "Up to 720p, lighter to send") } else { ("Picture quality first", "Up to 1080p") };
         p.left(head, area(r.x, r.y + 6.0, w, 19.0), 14.0, true, TEXT);
         p.left(if s.sharing { "From your next share on" } else { sub }, area(r.x, r.y + 24.0, w, 17.0), 12.0, false, MUTED);
         p.lines("Is the live choppy? Limit the game's frame rate a little, so the graphics card has time for both.",
             area(PAD, r.y + ROW_H + 2.0, W - 2.0 * PAD, 36.0), 12.5, MUTED);
-        p.right(&format!("Blink {}", env!("CARGO_PKG_VERSION")), area(W - PAD - 200.0, FOOT_Y, 200.0, BUTTON_H), 12.0, false, 0x7E808D);
+        p.right(&format!("Blink {}", env!("CARGO_PKG_VERSION")), area(W - PAD - 200.0, FOOT_Y, 200.0, BUTTON_H), 12.0, false, FAINT);
         return;
     }
     p.fill(CARD_AT, 7.0, CARD);
@@ -253,14 +316,14 @@ fn paint(p: &Pen, m: &Model, buttons: &[Button]) {
     }
     for i in 0..MAX_PEOPLE {
         let r = row(i);
-        p.fill(area(r.x, r.y, r.w, 1.0), 0.0, 0x2A2C36);
+        p.fill(area(r.x, r.y, r.w, 1.0), 0.0, RULE);
         let icon = area(r.x, r.y + 9.0, 30.0, 30.0);
         let x = icon.x + icon.w + 11.0;
         let w = until(r) - x;
         let who = if i == 0 { None } else { m.people.get(i - 1) };
         if i > 0 && who.is_none() {
             p.outline(icon, 6.0, LINE);
-            p.left("Empty seat", area(x, r.y, w, r.h), 13.0, false, 0x6E707D);
+            p.left("Empty seat", area(x, r.y, w, r.h), 13.0, false, FAINT);
             continue;
         }
         let name = who.map_or(&m.me, |p| &p.name);
@@ -273,9 +336,9 @@ fn paint(p: &Pen, m: &Model, buttons: &[Button]) {
             Some(_) => ("Offline".to_string(), MUTED),
         };
         let on = who.is_none_or(|p| p.online);
-        p.fill(icon, 6.0, if on { 0x34406E } else { 0x2A2C36 });
+        p.fill(icon, 6.0, if on { TINT } else { RULE });
         let letter: String = name.chars().take(1).flat_map(char::to_uppercase).collect();
-        p.centre(&letter, icon, 14.0, true, if on { 0xC8D4FF } else { MUTED });
+        p.centre(&letter, icon, 14.0, true, if on { TEXT } else { MUTED });
         p.left(name, area(x, r.y + 6.0, w, 19.0), 14.0, true, if on { TEXT } else { MUTED });
         p.left(&note, area(x, r.y + 24.0, w, 17.0), 12.0, false, c);
     }
@@ -442,7 +505,7 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     }
                 }
                 // Esc: one step back.
-                2 if state().is_some_and(|s| s.model.settings.is_some()) => post(UiMsg::Act(Act::Back)),
+                2 if state().is_some_and(|s| s.model.settings.is_some() || s.model.easy.is_some()) => post(UiMsg::Act(Act::Back)),
                 2 => post(UiMsg::CloseHome),
                 id if id >= FIRST_ID && wp.0 >> 16 == BN_CLICKED as usize => press(id - FIRST_ID),
                 _ => {}
@@ -479,7 +542,7 @@ mod tests {
         };
         Model {
             me: "Me".into(), mine, people: (0..people).map(person).collect(), live: None, sound: true,
-            share_key: Some("Ctrl+Shift+F9".into()), watch_key: None, settings: None,
+            share_key: Some("Ctrl+Shift+F9".into()), watch_key: None, settings: None, easy: None,
         }
     }
 
@@ -507,8 +570,17 @@ mod tests {
         for changing in [None, Some(Which::Share), Some(Which::Watch)] {
             let s = Settings { keys: ["Ctrl+Shift+Alt+Page Down".into(), "F8".into()], changing, note: None, defaults: false, smooth: true, sharing: false };
             let all = buttons(&Model { settings: Some(s), ..model(true, 2) });
-            assert_eq!(all.len(), 6);
+            assert_eq!(all.len(), 7);
             assert!(all.iter().all(|b| b.at.x >= PAD && b.at.x + b.at.w <= W - PAD + 0.1), "{all:?}");
+        }
+    }
+
+    #[test]
+    fn each_way_to_open_blink_can_be_turned_on_and_off() {
+        for first in [true, false] {
+            let e = Easy { on: [true, false, true], first, problem: None };
+            let acts: Vec<_> = buttons(&Model { easy: Some(e), ..model(true, 2) }).iter().map(|b| b.act).collect();
+            assert_eq!(acts, [Act::Turn(Way::Desktop, false), Act::Turn(Way::Search, true), Act::Turn(Way::Startup, false), Act::Back]);
         }
     }
 

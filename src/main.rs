@@ -4,6 +4,7 @@ mod audio;
 mod chooser;
 mod code;
 mod code_ui;
+mod easy;
 mod gpu;
 mod home;
 mod keys;
@@ -62,7 +63,9 @@ fn start() -> Result<()> {
         let size = if flag("--hd") { (1920, 1080) } else { (1280, 720) };
         return pattern::run(seconds, size, value("--fps").and_then(|s| s.parse().ok()).unwrap_or(60));
     }
-    if args.is_empty() && ui::already_running() {
+    // Started by Windows: wait near the clock, and leave any open copy alone.
+    let quiet = flag(easy::QUIET);
+    if quiet && ui::is_running() || args.is_empty() && ui::already_running() {
         return Ok(());
     }
     if unsafe { LoadLibraryW(w!("mfplat.dll")) }.is_err() {
@@ -82,7 +85,18 @@ fn start() -> Result<()> {
         profile.set_name(n);
     }
     win::open_log(&dir);
+    // Copies with their own profile are for tests, and never touch the user's desktop or Start menu.
+    let place = match value("--easy-in") {
+        Some(p) => Some(easy::Place::Test(p.into())),
+        None => value("--profile").is_none().then_some(easy::Place::Real),
+    };
+    if let Some(p) = &place {
+        p.follow();
+    }
     let set = ui::Settings {
+        offer: place.is_some() && !profile.offered() && !quiet,
+        place,
+        quiet,
         name: profile.name().to_string(),
         videos: profile.videos(),
         smooth: profile.smooth(),

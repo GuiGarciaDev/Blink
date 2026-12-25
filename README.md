@@ -1,8 +1,8 @@
 <p align="center"><img src="docs/banner.png" alt="Blink: share your screen and game sound with friends, straight from your PC to theirs. Press Ctrl+F9 and you're live." width="100%"></p>
 
 <p align="center">
-  <a href="https://github.com/GuiGarciaDev/Blink/releases/latest/download/Blink.exe"><img src="https://img.shields.io/badge/Download-Blink.exe-5882FF?style=for-the-badge&logoColor=white" alt="Download Blink.exe"></a>
-  <a href="https://github.com/GuiGarciaDev/Blink/releases"><img src="https://img.shields.io/github/v/release/GuiGarciaDev/Blink?style=for-the-badge&label=Version&color=2B2E3B" alt="Latest version"></a>
+  <a href="https://github.com/GuiGarciaDev/Blink/releases/latest/download/Blink.exe"><img src="https://img.shields.io/badge/Download-Blink.exe-ECEDEF?style=for-the-badge" alt="Download Blink.exe"></a>
+  <a href="https://github.com/GuiGarciaDev/Blink/releases"><img src="https://img.shields.io/github/v/release/GuiGarciaDev/Blink?style=for-the-badge&label=Version&color=313336" alt="Latest version"></a>
   <img src="https://img.shields.io/badge/Windows-10_%7C_11-2B2E3B?style=for-the-badge" alt="Windows 10 and 11">
 </p>
 
@@ -37,7 +37,7 @@ Voice still works on Discord, so the two go well together.
 
 ## Get started
 
-1. **[Download Blink.exe](https://github.com/GuiGarciaDev/Blink/releases/latest/download/Blink.exe)** and open it. There is nothing to install.
+1. **[Download Blink.exe](https://github.com/GuiGarciaDev/Blink/releases/latest/download/Blink.exe)** and open it. There is nothing to install. The first time, Blink offers a desktop icon, a place in Windows search, and starting with Windows.
 2. Click **Invite** and send the code, such as `K7QM-2XRD`, to a friend. Make a new one for each friend.
 3. Your friend opens Blink, clicks **Join with a code** and types it.
 4. Press **`Ctrl+F9`** and pick what to share.
@@ -115,7 +115,7 @@ Blink keeps its settings in `%APPDATA%\Blink\profile.json`: `name`, `max_kbps`, 
 **Never share this file.** It holds the private key that proves you are you. The log beside it, `log.txt`, helps when something goes wrong,
 but it can contain your friends' names.
 
-Closing the window keeps Blink running. To quit, right-click the blue dot near the clock.
+Closing the window keeps Blink running. To quit, right-click the Blink icon near the clock.
 </details>
 
 ## Build it yourself
@@ -144,7 +144,7 @@ O Blink mostra a sua tela e o som do jogo para até três amigos, direto do seu 
 Ele nasceu depois de 17 de agosto de 2026, quando o compartilhamento de tela do Discord foi suspenso no Brasil por ordem da ANPD.
 O Blink não desbloqueia o Discord: é um app separado, só para pessoas que você convidou.
 
-1. **[Baixe o Blink.exe](https://github.com/GuiGarciaDev/Blink/releases/latest/download/Blink.exe)** e abra. Não precisa instalar.
+1. **[Baixe o Blink.exe](https://github.com/GuiGarciaDev/Blink/releases/latest/download/Blink.exe)** e abra. Não precisa instalar. Na primeira vez, o Blink oferece criar um ícone na área de trabalho, aparecer na busca do Windows e iniciar com o Windows.
    Se o Windows mostrar um aviso, clique em **Mais informações** e depois em **Executar assim mesmo**.
 2. Clique em **Invite** e mande o código para um amigo. Ele clica em **Join with a code** e digita o código.
 3. Aperte **`Ctrl+F9`** para transmitir e **`Ctrl+F10`** para assistir.

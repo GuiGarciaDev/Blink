@@ -1,5 +1,5 @@
 //! The small window for entering an invite code, or showing a new one.
-use crate::{skin::{self, Look, Touch}, ui::{UiMsg, post}, win::*};
+use crate::{skin::{self, Look, Touch, gdi}, ui::{UiMsg, post}, win::*};
 use std::cell::RefCell;
 use windows::{
     Win32::{
@@ -40,8 +40,6 @@ const SIZE: (i32, i32) = (420, 236);
 const FIELD: (i32, i32, i32, i32) = (24, 84, 372, 50);
 const OK: usize = 1;
 const CANCEL: usize = 2;
-const BACK: (u32, u32, u32) = (24, 25, 31);
-const INPUT: (u32, u32, u32) = (38, 40, 50);
 
 fn with<T>(f: impl FnOnce(&mut State) -> T) -> Option<T> {
     STATE.with_borrow_mut(|s| s.as_mut().map(f))
@@ -99,7 +97,7 @@ pub fn open(mode: Mode, text: &str, status: &str) -> windows::core::Result<()> {
         child(w!("BUTTON"), cancel, draw, CANCEL, (322, 194, 74, 28), fonts[2])?;
         STATE.set(Some(State {
             hwnd, edit, button, mode, status: status.into(), bad: false, scale, fonts,
-            field: CreateSolidBrush(rgb(INPUT.0, INPUT.1, INPUT.2)),
+            field: CreateSolidBrush(gdi(skin::INPUT)),
         }));
         let mut r = RECT { left: 0, top: 0, right: px(SIZE.0), bottom: px(SIZE.1) };
         AdjustWindowRect(&mut r, WS_POPUP | WS_CAPTION | WS_SYSMENU, false)?;
@@ -151,20 +149,20 @@ fn paint(hwnd: HWND) {
         with(|s| {
             let px = |v: i32| (v as f32 * s.scale) as i32;
             let area = |x, y, w, h| RECT { left: px(x), top: px(y), right: px(x + w), bottom: px(y + h) };
-            fill(dc, area(0, 0, SIZE.0 + 2, SIZE.1 + 2), rgb(BACK.0, BACK.1, BACK.2));
+            fill(dc, area(0, 0, SIZE.0 + 2, SIZE.1 + 2), gdi(skin::BACK));
             let (head, sub) = match s.mode {
                 Mode::Join => ("Enter your friend's code", "It looks like K7QM-2XRD. Capitals don't matter."),
                 Mode::Invite => ("Your invite code", "Send it or read it out. It lets in one friend, for 48 hours."),
             };
-            text(dc, head, area(24, 18, 372, 26), s.fonts[2], rgb(240, 240, 245), DT_LEFT | DT_VCENTER);
-            text(dc, sub, area(24, 44, 372, 24), s.fonts[1], rgb(150, 152, 165), DT_LEFT | DT_VCENTER);
+            text(dc, head, area(24, 18, 372, 26), s.fonts[2], gdi(skin::TEXT), DT_LEFT | DT_VCENTER);
+            text(dc, sub, area(24, 44, 372, 24), s.fonts[1], gdi(skin::MUTED), DT_LEFT | DT_VCENTER);
             let (x, y, w, h) = FIELD;
             let (fw, fh) = (w as f32, h as f32);
             skin::draw(dc, area(x, y, w, h), s.scale, skin::BACK, |p| {
                 p.fill(skin::area(0.0, 0.0, fw, fh), 6.0, skin::INPUT);
                 p.outline(skin::area(0.0, 0.0, fw, fh), 6.0, skin::ACCENT);
             });
-            let c = if s.bad { rgb(255, 120, 120) } else { rgb(150, 200, 160) };
+            let c = if s.bad { gdi(0xFF7878) } else { gdi(skin::GREEN) };
             let mut wide: Vec<u16> = s.status.encode_utf16().collect();
             let mut r = area(24, 140, 372, 42);
             let old = SelectObject(dc, s.fonts[1].into());
@@ -199,8 +197,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             // Read-only fields ask with the "static" message.
             WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
                 let dc = HDC(wp.0 as _);
-                SetTextColor(dc, rgb(245, 245, 250));
-                SetBkColor(dc, rgb(INPUT.0, INPUT.1, INPUT.2));
+                SetTextColor(dc, gdi(skin::TEXT));
+                SetBkColor(dc, gdi(skin::INPUT));
                 return LRESULT(with(|s| s.field.0 as isize).unwrap_or(0));
             }
             WM_COMMAND if wp.0 & 0xffff == CANCEL => post(UiMsg::CloseCode),

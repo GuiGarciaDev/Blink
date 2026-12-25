@@ -129,13 +129,13 @@ pub fn toggle_mute() {
 
 fn paint(p: &Pen, s: &State) {
     let off = s.muted || s.level == 0;
-    p.fill(area(8.0, 9.0, 60.0, 26.0), RADIUS, if s.muted { 0xC83C46 } else { 0x323541 });
+    p.fill(area(8.0, 9.0, 60.0, 26.0), RADIUS, if s.muted { DANGER } else { PLAIN });
     p.centre(if s.muted { "Muted" } else { "Mute" }, area(8.0, 9.0, 60.0, 26.0), 12.5, true, TEXT);
     let x = TRACK.w * s.level as f32 / MAX as f32;
     p.fill(TRACK, 2.0, LINE);
     p.fill(area(TRACK.x, TRACK.y, x, TRACK.h), 2.0, if off { MUTED } else { ACCENT });
     // Where normal volume is.
-    p.fill(area(TRACK.x + TRACK.w / 2.0 - 0.5, TRACK.y - 5.0, 1.0, 14.0), 0.0, 0x5A5E70);
+    p.fill(area(TRACK.x + TRACK.w / 2.0 - 0.5, TRACK.y - 5.0, 1.0, 14.0), 0.0, FAINT);
     p.fill(area(TRACK.x + x - 6.0, TRACK.y - 4.0, 12.0, 12.0), 4.0, if off { MUTED } else { TEXT });
     p.right(&format!("{}%", s.level), area(268.0, 0.0, 50.0, H), 13.0, true, if off { MUTED } else { TEXT });
 }

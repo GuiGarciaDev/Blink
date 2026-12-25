@@ -1,5 +1,5 @@
 //! Tray icon, global hotkeys, on-screen badges, and the glue between everything.
-use crate::{audio::{self, PlayCtl}, chooser, code, code_ui::{self, Mode}, home::{self, Act}, keys::{self, Hotkey, Which}, log, net::*, picker, profile::Video, room::MAX_PEOPLE, share::{self, ShareCtl, Signal, Source}, viewer, win::*};
+use crate::{audio::{self, PlayCtl}, chooser, code, code_ui::{self, Mode}, easy::Place, home::{self, Act}, keys::{self, Hotkey, Which}, log, net::*, picker, profile::Video, room::MAX_PEOPLE, share::{self, ShareCtl, Signal, Source}, skin::{ACCENT, BACK, RED, TEXT, gdi}, viewer, win::*};
 use anyhow::Result;
 use iroh::EndpointId;
 use std::{
@@ -50,6 +50,8 @@ pub enum UiMsg {
     JoinWindow,
     Leave,
     Invite,
+    /// The taskbar was restarted and forgot our icon.
+    TaskbarBack,
     Quit,
 }
 
@@ -84,6 +86,16 @@ pub fn post(m: UiMsg) {
 /// 0.3.0 -> 300
 fn build_number() -> isize {
     env!("CARGO_PKG_VERSION").split('.').filter_map(|p| p.parse::<isize>().ok()).fold(0, |n, p| n * 10 + p)
+}
+
+/// The message Windows sends to every app when the taskbar starts.
+fn taskbar_message() -> u32 {
+    static ID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *ID.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) })
+}
+
+pub fn is_running() -> bool {
+    unsafe { FindWindowW(w!("BlinkMain"), None) }.is_ok()
 }
 
 /// Handles Blink being opened while a copy is already running. True means this one should close.
@@ -132,6 +144,7 @@ extern "system" fn mainproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         }
         WM_TIMER => post(UiMsg::HideToast),
         WM_CLOSE | WM_ENDSESSION => post(UiMsg::Quit),
+        _ if msg == taskbar_message() => post(UiMsg::TaskbarBack),
         _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
     LRESULT(0)
@@ -206,7 +219,7 @@ extern "system" fn badgeproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             let px = |v: i32| v * k / 96;
             let mut r = RECT::default();
             let _ = GetClientRect(hwnd, &mut r);
-            fill(dc, r, rgb(24, 25, 31));
+            fill(dc, r, gdi(BACK));
             let b = CreateSolidBrush(*dot);
             let old = SelectObject(dc, b.into());
             let c = r.bottom / 2;
@@ -215,7 +228,7 @@ extern "system" fn badgeproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             let _ = DeleteObject(b.into());
             let f = font(px(15), true);
             r.left = px(32);
-            text(dc, s, r, f, rgb(240, 240, 245), DT_LEFT | DT_VCENTER);
+            text(dc, s, r, f, gdi(TEXT), DT_LEFT | DT_VCENTER);
             let _ = DeleteObject(f.into());
         });
         let _ = EndPaint(hwnd, &ps);
@@ -256,6 +269,12 @@ pub struct Settings {
     pub private: bool,
     pub auto_watch: bool,
     pub background: bool,
+    /// Started by Windows, so don't open the window.
+    pub quiet: bool,
+    /// Offer a desktop icon and the like when the window opens.
+    pub offer: bool,
+    /// Where those go. None in tests that aren't about them.
+    pub place: Option<Place>,
 }
 
 struct App {
@@ -265,6 +284,8 @@ struct App {
     /// The shortcuts we really got: share, watch.
     keys: [Option<Hotkey>; 2],
     settings_open: bool,
+    /// The page about a desktop icon and the like.
+    easy: Option<home::Easy>,
     changing: Option<Which>,
     note: Option<(String, bool)>,
     chooser: HWND,
@@ -285,13 +306,10 @@ struct App {
     watching: Option<Watching>,
 }
 
-const RED: COLORREF = COLORREF(0x003C3CF0);
-const BLUE: COLORREF = COLORREF(0x00FF8258);
-
 impl App {
     fn say(&self, s: &str) {
         log!("ui: {s}");
-        self.toast.show(s, BLUE);
+        self.toast.show(s, gdi(ACCENT));
         unsafe { SetTimer(Some(self.main), 1, 6000, None) };
     }
 
@@ -329,7 +347,7 @@ impl App {
         }
         self.share = Some(ctl);
         self.watchers = 0;
-        self.live.show("LIVE  ·  nobody watching yet", RED);
+        self.live.show("LIVE  ·  nobody watching yet", gdi(RED));
     }
 
     fn close_picker(&mut self) {
@@ -479,6 +497,18 @@ impl App {
         self.settings_open = false;
     }
 
+    /// `first` is the offer when Blink is opened for the first time.
+    fn open_easy(&mut self, first: bool) {
+        let Some(p) = &self.set.place else { return };
+        self.easy = Some(home::Easy { on: p.on(), first, problem: None });
+    }
+
+    fn close_easy(&mut self) {
+        if self.easy.take().is_some_and(|e| e.first) {
+            self.net.send(Cmd::SaveOffered);
+        }
+    }
+
     /// Several friends are live: let the user choose.
     fn ask_whom(&self, ids: &[EndpointId]) {
         let find = |id: &EndpointId| self.friends.iter().find(|f| f.id == *id);
@@ -506,6 +536,7 @@ impl App {
             sound: self.set.sound,
             share_key: self.key_name(Which::Share),
             watch_key: self.key_name(Which::Watch),
+            easy: self.easy.clone(),
             settings: self.settings_open.then(|| home::Settings {
                 keys: [Which::Share, Which::Watch].map(|w| self.key_name(w).unwrap_or("None".into())),
                 changing: self.changing,
@@ -643,7 +674,7 @@ impl App {
                 if self.set.auto_watch {
                     self.watch(id);
                 } else {
-                    let how = self.key_name(Which::Watch).unwrap_or("right-click the blue dot".into());
+                    let how = self.key_name(Which::Watch).unwrap_or("right-click the Blink icon".into());
                     let (too, what) = if others { (" too", "choose") } else { ("", "watch") };
                     self.say(&format!("{name} is live{too}  ·  {how} to {what}"));
                 }
@@ -654,7 +685,7 @@ impl App {
                 self.watchers = n;
                 if self.share.is_some() {
                     let s = if n == 0 { "nobody watching".into() } else { format!("{n} watching") };
-                    self.live.show(&format!("LIVE  ·  {s}"), RED);
+                    self.live.show(&format!("LIVE  ·  {s}"), gdi(RED));
                 }
             }
         }
@@ -713,6 +744,7 @@ impl App {
             }
             UiMsg::NewKey(k) => self.new_key(k),
             UiMsg::Menu(M_SETTINGS) => {
+                self.close_easy();
                 self.settings_open = true;
                 self.note = self.conflict();
                 post(UiMsg::Hello);
@@ -728,10 +760,11 @@ impl App {
                 home::open(self.home);
             }
             UiMsg::CloseHome => {
+                self.close_easy();
                 self.leave_settings();
                 let _ = unsafe { ShowWindow(self.home, SW_HIDE) };
                 if !std::mem::replace(&mut self.told_about_tray, true) {
-                    self.say("Blink is still running  ·  right-click the blue dot near the clock");
+                    self.say("Blink is still running  ·  right-click the Blink icon near the clock");
                 }
             }
             UiMsg::Act(a) => match a {
@@ -744,6 +777,17 @@ impl App {
                 Act::Leave => post(UiMsg::Menu(M_LEAVE)),
                 Act::Remove(id) => self.remove(id),
                 Act::Settings => post(UiMsg::Menu(M_SETTINGS)),
+                Act::Easy => self.open_easy(false),
+                Act::Turn(way, on) => {
+                    if let (Some(p), Some(e)) = (&self.set.place, &mut self.easy) {
+                        e.problem = p.set(way, on).err().map(|e| {
+                            log!("easy: {way:?}: {e:#}");
+                            e.to_string()
+                        });
+                        e.on = p.on();
+                    }
+                }
+                Act::Back if self.easy.is_some() => self.close_easy(),
                 Act::Back => self.leave_settings(),
                 Act::Change(w) if self.changing == Some(w) => self.new_key(None),
                 Act::Change(w) => {
@@ -779,6 +823,7 @@ impl App {
                     self.say(&p);
                 }
             }
+            UiMsg::TaskbarBack => tray(self.main, NIM_ADD, self.key_name(Which::Share).as_deref()),
             UiMsg::Net(e) => self.net_event(e),
             UiMsg::TrayMenu => self.menu(),
             UiMsg::Menu(M_SHARE) => post(UiMsg::ShareKey),
@@ -851,7 +896,7 @@ fn tray(hwnd: HWND, what: NOTIFY_ICON_MESSAGE, key: Option<&str>) {
             uID: 1,
             uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
             uCallbackMessage: WM_TRAY,
-            hIcon: dot_icon(),
+            hIcon: icon(small_icon()),
             ..Default::default()
         };
         for (a, b) in d.szTip.iter_mut().zip(key.map_or("Blink".into(), |k| format!("Blink – {k} to share")).encode_utf16()) {
@@ -898,16 +943,19 @@ pub fn run(net: Net, set: Settings, started: Instant) -> Result<()> {
         tray(main, NIM_ADD, None);
         let empty = home::Model {
             me: set.name.clone(), mine: true, people: vec![], live: None, sound: set.sound,
-            share_key: None, watch_key: None, settings: None,
+            share_key: None, watch_key: None, easy: None, settings: None,
         };
         let home = home::create(inst, empty)?;
         let mut app = App {
-            home, told_about_tray: false, watchers: 0, net, main, keys: [None; 2], settings_open: false, changing: None, note: None,
+            home, told_about_tray: false, watchers: 0, net, main, keys: [None; 2], settings_open: false, easy: None, changing: None, note: None,
             chooser: choose, lives: 0, picker: pick, live: Badge::new(inst, 0)?, toast: Badge::new(inst, 1)?,
             mine: true, friends: vec![], share: None, prepared: None, watching: None, set,
         };
         app.claim_keys();
-        if !app.set.background {
+        if !app.set.background && !app.set.quiet {
+            if app.set.offer {
+                app.open_easy(true);
+            }
             post(UiMsg::Hello);
         }
         log!("ui: ready {:?} after launch", started.elapsed());

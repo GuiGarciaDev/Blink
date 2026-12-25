@@ -72,7 +72,7 @@ fn paint(p: &Pen, s: &State) {
     for (i, it) in s.items.iter().enumerate() {
         let r = area(10.0, TOP + i as f32 * ROW, W - 20.0, ROW - 4.0);
         let on = i == s.selected;
-        p.fill(r, RADIUS, if on { 0x2C3558 } else { CARD });
+        p.fill(r, RADIUS, if on { TINT } else { CARD });
         if on {
             p.outline(r, RADIUS, ACCENT);
         }
